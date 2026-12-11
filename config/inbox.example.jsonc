@@ -1,0 +1,24 @@
+// Privacy-gated, read-only inbox scan settings (Fastmail JMAP or IMAP).
+// Secrets (FASTMAIL_API_TOKEN or IMAP_PASSWORD) ALWAYS live in ~/.config/jobhunt/secrets.env, never here.
+{
+  // "auto" uses JMAP when FASTMAIL_API_TOKEN (or JMAP_TOKEN) is set,
+  // otherwise falls back to IMAP (IMAP_HOST / IMAP_USER / IMAP_PASSWORD).
+  "provider": "auto",
+
+  // Custom domain for per-company email aliases (e.g. acme@example.dev, globex@example.dev).
+  // Matches To / Delivered-To / X-Delivered-To headers in Stage 1 before fetching subjects or bodies.
+  // Can also be set via INBOX_ALIAS_DOMAIN in ~/.config/jobhunt/secrets.env.
+  // "aliasDomain": "example.dev",
+
+  // Optional explicit alias local-part -> company name overrides for non-obvious slugs:
+  // "aliases": {
+  //   "acme-eng": "Acme"
+  // },
+
+  // Mailboxes to scan. Fastmail users often archive mail out of INBOX:
+  "mailboxes": ["INBOX", "Archive"],
+
+  // If true, high-confidence interview invites ("next_step") automatically advance
+  // jobs from "applied" -> "interviewing". When false, they add a timeline event only.
+  "autoInterviewing": false
+}

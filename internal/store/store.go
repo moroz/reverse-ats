@@ -1,0 +1,1064 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/moroz/reverse-ats/internal/model"
+	"github.com/moroz/reverse-ats/internal/normalize"
+)
+
+const SchemaSQL = `
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  company TEXT NOT NULL,
+  company_norm TEXT NOT NULL,
+  title TEXT NOT NULL,
+  title_norm TEXT NOT NULL,
+  location TEXT,
+  location_norm TEXT,
+  remote TEXT,
+  description TEXT,
+  salary_min REAL,
+  salary_max REAL,
+  salary_currency TEXT,
+  salary_period TEXT,
+  company_domain TEXT,
+  primary_url TEXT NOT NULL,
+  posted_at TEXT,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'new',
+  prefilter TEXT,
+  score INTEGER,
+  triage_json TEXT,
+  triaged_at TEXT,
+  triage_model TEXT,
+  applied_at TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_fp ON jobs(fingerprint);
+CREATE INDEX IF NOT EXISTS jobs_company ON jobs(company_norm);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, score);
+
+CREATE TABLE IF NOT EXISTS sightings (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  source TEXT NOT NULL,
+  url TEXT NOT NULL,
+  external_id TEXT,
+  seen_at TEXT NOT NULL,
+  UNIQUE(source, url)
+);
+CREATE INDEX IF NOT EXISTS sightings_url ON sightings(url);
+CREATE INDEX IF NOT EXISTS sightings_ext ON sightings(source, external_id);
+
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY,
+  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  at TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_job ON events(job_id, at);
+
+CREATE TABLE IF NOT EXISTS inbox_seen (
+  message_hash TEXT PRIMARY KEY,
+  job_id INTEGER,
+  at TEXT NOT NULL
+);
+`
+
+type Backend string
+
+const (
+	BackendSQLite Backend = "sqlite"
+	BackendTurso  Backend = "turso"
+)
+
+var ErrNotFound = errors.New("job not found")
+
+type Store struct {
+	DB      *sql.DB
+	Backend Backend
+}
+
+type OpenOptions struct {
+	LocalPath   string
+	DefaultPath string
+}
+
+type tursoFileConfig struct {
+	URL       string `json:"url"`
+	AuthToken string `json:"authToken"`
+}
+
+func resolveTursoConfig() (rawURL string, authToken string, ok bool, err error) {
+	rawURL = strings.TrimSpace(os.Getenv("TURSO_DATABASE_URL"))
+	authToken = strings.TrimSpace(os.Getenv("TURSO_AUTH_TOKEN"))
+	cfgPath := strings.TrimSpace(os.Getenv("JOBHUNT_TURSO_CONFIG"))
+	explicitCfg := cfgPath != ""
+	if cfgPath == "" {
+		base := os.Getenv("XDG_CONFIG_HOME")
+		if base == "" {
+			if h, e := os.UserHomeDir(); e == nil {
+				base = filepath.Join(h, ".config")
+			}
+		}
+		if base != "" {
+			cfgPath = filepath.Join(base, "jobhunt", "turso.json")
+		}
+	}
+	if rawURL == "" && authToken == "" && cfgPath != "" {
+		raw, readErr := os.ReadFile(cfgPath)
+		if readErr != nil {
+			if !explicitCfg && errors.Is(readErr, fs.ErrNotExist) {
+				return "", "", false, nil
+			}
+			return "", "", false, fmt.Errorf("cannot read Turso configuration from %s: %w", cfgPath, readErr)
+		}
+		var fc tursoFileConfig
+		if jErr := json.Unmarshal(raw, &fc); jErr != nil {
+			return "", "", false, fmt.Errorf("cannot parse Turso configuration from %s: %w", cfgPath, jErr)
+		}
+		rawURL = strings.TrimSpace(fc.URL)
+		authToken = strings.TrimSpace(fc.AuthToken)
+	}
+	if rawURL == "" && authToken == "" {
+		return "", "", false, nil
+	}
+	if !strings.HasPrefix(rawURL, "libsql://") && !strings.HasPrefix(rawURL, "https://") && !strings.HasPrefix(rawURL, "http://") {
+		return "", "", false, errors.New("Turso requires a libsql:// (or https://) database URL and auth token")
+	}
+	if authToken == "" && !strings.HasPrefix(rawURL, "http://") {
+		return "", "", false, errors.New("Turso requires TURSO_AUTH_TOKEN")
+	}
+	return rawURL, authToken, true, nil
+}
+
+// Open connects to either a local SQLite database or a remote Turso/libSQL database.
+func Open(opts OpenOptions) (*Store, error) {
+	override := opts.LocalPath
+	if override == "" {
+		override = strings.TrimSpace(os.Getenv("JOBHUNT_DB"))
+	}
+
+	if override == "" {
+		tursoURL, token, hasTurso, err := resolveTursoConfig()
+		if err != nil {
+			return nil, err
+		}
+		if hasTurso {
+			u, err := url.Parse(tursoURL)
+			if err != nil {
+				return nil, err
+			}
+			if token != "" {
+				q := u.Query()
+				q.Set("authToken", token)
+				u.RawQuery = q.Encode()
+			}
+			db, err := sql.Open(tursoDriverName, u.String())
+			if err != nil {
+				return nil, fmt.Errorf("open turso: %w", err)
+			}
+			db.SetMaxOpenConns(4)
+			return &Store{DB: db, Backend: BackendTurso}, nil
+		}
+	}
+
+	path := override
+	if path == "" {
+		path = opts.DefaultPath
+	}
+	if path == "" {
+		path = ":memory:"
+	}
+	var dsn string
+	if path == ":memory:" {
+		dsn = "file::memory:?cache=shared"
+	} else {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return nil, err
+		}
+		dsn = abs
+	}
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// Single open connection avoids SQLITE_BUSY under concurrent writes.
+	db.SetMaxOpenConns(1)
+
+	pragmas := "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;"
+	if path != ":memory:" {
+		pragmas = "PRAGMA journal_mode = WAL; " + pragmas
+	}
+	if _, err := db.Exec(pragmas); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite pragmas: %w", err)
+	}
+	if _, err := db.Exec(SchemaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("sqlite schema: %w", err)
+	}
+	return &Store{DB: db, Backend: BackendSQLite}, nil
+}
+
+// OpenMemory opens an isolated in-memory SQLite database for tests.
+func OpenMemory() (*Store, error) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA foreign_keys = ON;"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err := db.Exec(SchemaSQL); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{DB: db, Backend: BackendSQLite}, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.DB == nil {
+		return nil
+	}
+	return s.DB.Close()
+}
+
+// EnsureSchema ensures the tables exist on remote Turso databases (useful on `jobhunt init`).
+func (s *Store) EnsureSchema() error {
+	_, err := s.DB.Exec(SchemaSQL)
+	return err
+}
+
+func NowISO() string {
+	return time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+}
+
+// DBTX abstracts *sql.DB and *sql.Tx so helpers work both inside and outside transactions.
+type DBTX interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	Query(query string, args ...any) (*sql.Rows, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func (s *Store) WithTx(fn func(tx *sql.Tx) error) error {
+	tx, err := s.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+const jobSelectColumns = `id, fingerprint, company, company_norm, title, title_norm,
+  location, location_norm, remote, description,
+  salary_min, salary_max, salary_currency, salary_period,
+  company_domain, primary_url, posted_at, first_seen, last_seen,
+  status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, updated_at`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func ScanJobRow(sc rowScanner) (model.JobRow, error) {
+	var j model.JobRow
+	var status string
+	err := sc.Scan(
+		&j.ID, &j.Fingerprint, &j.Company, &j.CompanyNorm, &j.Title, &j.TitleNorm,
+		&j.Location, &j.LocationNorm, &j.Remote, &j.Description,
+		&j.SalaryMin, &j.SalaryMax, &j.SalaryCurrency, &j.SalaryPeriod,
+		&j.CompanyDomain, &j.PrimaryURL, &j.PostedAt, &j.FirstSeen, &j.LastSeen,
+		&status, &j.Prefilter, &j.Score, &j.TriageJSON, &j.TriagedAt, &j.TriageModel, &j.AppliedAt, &j.UpdatedAt,
+	)
+	j.Status = model.Status(status)
+	return j, err
+}
+
+func (s *Store) GetJob(id int64) (*model.JobRow, error) {
+	return GetJobTx(s.DB, id)
+}
+
+func GetJobTx(q DBTX, id int64) (*model.JobRow, error) {
+	row := q.QueryRow("SELECT "+jobSelectColumns+" FROM jobs WHERE id = ?", id)
+	j, err := ScanJobRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &j, nil
+}
+
+func AddEventTx(q DBTX, jobID int64, kind, actor, detail string) error {
+	_, err := q.Exec(
+		"INSERT INTO events (job_id, at, kind, actor, detail) VALUES (?, ?, ?, ?, ?)",
+		jobID, NowISO(), kind, actor, detail,
+	)
+	return err
+}
+
+func (s *Store) AddEvent(jobID int64, kind, actor, detail string) error {
+	return AddEventTx(s.DB, jobID, kind, actor, detail)
+}
+
+func (s *Store) SetStatus(id int64, status model.Status, actor, note string) error {
+	if !model.IsValidStatus(string(status)) {
+		return fmt.Errorf("unknown status %q", status)
+	}
+	if actor == "" {
+		actor = "cli"
+	}
+	trimmedNote := strings.TrimSpace(note)
+	return s.WithTx(func(tx *sql.Tx) error {
+		job, err := GetJobTx(tx, id)
+		if err != nil {
+			return err
+		}
+		if job == nil {
+			return fmt.Errorf("%w: #%d", ErrNotFound, id)
+		}
+		if job.Status == status && trimmedNote == "" {
+			return nil
+		}
+		now := NowISO()
+		_, err = tx.Exec(
+			`UPDATE jobs
+			 SET status = ?, updated_at = ?,
+			     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END
+			 WHERE id = ?`,
+			string(status), now, string(status), now, id,
+		)
+		if err != nil {
+			return err
+		}
+		detail := fmt.Sprintf("%s → %s", job.Status, status)
+		if trimmedNote != "" {
+			detail += " — " + trimmedNote
+		}
+		return AddEventTx(tx, id, "status", actor, detail)
+	})
+}
+
+func (s *Store) BulkUpdateStatus(ids []int64, status model.Status, actor string) (int, error) {
+	if !model.IsValidStatus(string(status)) {
+		return 0, fmt.Errorf("unknown status %q", status)
+	}
+	if actor == "" {
+		actor = "you"
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return 0, nil
+	}
+	now := NowISO()
+	updated := 0
+	err := s.WithTx(func(tx *sql.Tx) error {
+		for _, id := range uniq {
+			var prev string
+			err := tx.QueryRow("SELECT status FROM jobs WHERE id = ?", id).Scan(&prev)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if model.Status(prev) == status {
+				continue
+			}
+			_, err = tx.Exec(
+				`UPDATE jobs
+				 SET status = ?, updated_at = ?,
+				     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END
+				 WHERE id = ?`,
+				string(status), now, string(status), now, id,
+			)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(
+				"INSERT INTO events (job_id, at, kind, actor, detail) VALUES (?, ?, 'status', ?, ?)",
+				id, now, actor, fmt.Sprintf("%s → %s", prev, status),
+			)
+			if err != nil {
+				return err
+			}
+			updated++
+		}
+		return nil
+	})
+	return updated, err
+}
+
+func (s *Store) AddJobNote(id int64, text, actor string) error {
+	trimmed := strings.TrimSpace(text)
+	if len([]rune(trimmed)) > 5000 {
+		trimmed = string([]rune(trimmed)[:5000])
+	}
+	if trimmed == "" {
+		return errors.New("note cannot be empty")
+	}
+	if actor == "" {
+		actor = "you"
+	}
+	now := NowISO()
+	return s.WithTx(func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRow("SELECT 1 FROM jobs WHERE id = ?", id).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: #%d", ErrNotFound, id)
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO events (job_id, at, kind, actor, detail) VALUES (?, ?, 'note', ?, ?)",
+			id, now, actor, trimmed,
+		); err != nil {
+			return err
+		}
+		_, err := tx.Exec("UPDATE jobs SET updated_at = ? WHERE id = ?", now, id)
+		return err
+	})
+}
+
+func (s *Store) StatusCounts() (map[string]int, error) {
+	rows, err := s.DB.Query("SELECT status, COUNT(*) FROM jobs GROUP BY status")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return nil, err
+		}
+		out[st] = n
+	}
+	return out, rows.Err()
+}
+
+func ParseTriageJSON(raw *string) *model.TriageResult {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil
+	}
+	var tr model.TriageResult
+	if err := json.Unmarshal([]byte(*raw), &tr); err != nil {
+		return nil
+	}
+	return &tr
+}
+
+type SortKey string
+type SortDir string
+
+const (
+	SortScore   SortKey = "score"
+	SortCompany SortKey = "company"
+	SortTitle   SortKey = "title"
+	SortStatus  SortKey = "status"
+	SortSalary  SortKey = "salary"
+	SortUpdated SortKey = "updated"
+	SortPosted  SortKey = "posted"
+	SortNewest  SortKey = "newest"
+
+	DirAsc  SortDir = "asc"
+	DirDesc SortDir = "desc"
+)
+
+func DefaultDirForSort(sort SortKey) SortDir {
+	switch sort {
+	case SortCompany, SortTitle, SortStatus:
+		return DirAsc
+	default:
+		return DirDesc
+	}
+}
+
+func DefaultSortForTab(tab model.TabKey) (SortKey, SortDir) {
+	if tab == model.TabActive || tab == model.TabRejected {
+		return SortUpdated, DefaultDirForSort(SortUpdated)
+	}
+	return SortScore, DefaultDirForSort(SortScore)
+}
+
+type ListJobsFilter struct {
+	Tab      model.TabKey
+	Status   model.Status
+	Statuses []model.Status
+	Query    string
+	MinScore int
+	Remote   string
+	Sort     SortKey
+	Dir      SortDir
+	Limit    int
+	Offset   int
+}
+
+func escapeLike(q string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(q) + "%"
+}
+
+func buildWhere(f ListJobsFilter) (string, []any) {
+	var clauses []string
+	var args []any
+
+	if f.Status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, string(f.Status))
+	} else if len(f.Statuses) > 0 {
+		ph := make([]string, len(f.Statuses))
+		for i, st := range f.Statuses {
+			ph[i] = "?"
+			args = append(args, string(st))
+		}
+		clauses = append(clauses, "status IN ("+strings.Join(ph, ",")+")")
+	} else if f.Tab != "" {
+		tab, ok := model.FindTab(string(f.Tab))
+		if !ok {
+			tab = model.Tabs[0]
+		}
+		if tab.Key != model.TabAll {
+			ph := make([]string, len(tab.Statuses))
+			for i, st := range tab.Statuses {
+				ph[i] = "?"
+				args = append(args, string(st))
+			}
+			clauses = append(clauses, "status IN ("+strings.Join(ph, ",")+")")
+		}
+	}
+
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := escapeLike(q)
+		clauses = append(clauses, `(title LIKE ? ESCAPE '\' OR company LIKE ? ESCAPE '\' OR location LIKE ? ESCAPE '\' OR triage_json LIKE ? ESCAPE '\')`)
+		args = append(args, like, like, like, like)
+	}
+
+	if f.MinScore > 0 {
+		clauses = append(clauses, "score >= ?")
+		args = append(args, f.MinScore)
+	}
+
+	if f.Remote != "" && f.Remote != "all" {
+		clauses = append(clauses, "remote = ?")
+		args = append(args, f.Remote)
+	}
+
+	if len(clauses) == 0 {
+		return "", args
+	}
+	return "WHERE " + strings.Join(clauses, " AND "), args
+}
+
+func (s *Store) ListJobs(f ListJobsFilter) ([]model.JobRow, error) {
+	where, args := buildWhere(f)
+	sortKey := f.Sort
+	dir := f.Dir
+	if sortKey == "" {
+		sortKey, _ = DefaultSortForTab(f.Tab)
+	}
+	if dir == "" {
+		dir = DefaultDirForSort(sortKey)
+	}
+	d := "DESC"
+	if dir == DirAsc {
+		d = "ASC"
+	}
+
+	var orderBy string
+	switch sortKey {
+	case SortCompany:
+		orderBy = fmt.Sprintf("company_norm %s, title_norm %s, id DESC", d, d)
+	case SortTitle:
+		orderBy = fmt.Sprintf("title_norm %s, company_norm %s, id DESC", d, d)
+	case SortStatus:
+		orderBy = fmt.Sprintf(`CASE status
+			WHEN 'offer' THEN 1
+			WHEN 'interviewing' THEN 2
+			WHEN 'applied' THEN 3
+			WHEN 'shortlisted' THEN 4
+			WHEN 'new' THEN 5
+			WHEN 'withdrawn' THEN 6
+			WHEN 'rejected' THEN 7
+			WHEN 'ghosted' THEN 8
+			WHEN 'closed' THEN 9
+			WHEN 'skipped' THEN 10
+			ELSE 99
+		END %s, score IS NULL, score DESC, id DESC`, d)
+	case SortSalary:
+		orderBy = fmt.Sprintf("(salary_max IS NULL AND salary_min IS NULL), COALESCE(salary_max, salary_min) %s, id DESC", d)
+	case SortUpdated:
+		orderBy = fmt.Sprintf("updated_at %s, id DESC", d)
+	case SortPosted:
+		orderBy = fmt.Sprintf("posted_at IS NULL, posted_at %s, id DESC", d)
+	case SortNewest:
+		orderBy = fmt.Sprintf("first_seen %s, id DESC", d)
+	default:
+		orderBy = fmt.Sprintf("score IS NULL, score %s, first_seen DESC, id DESC", d)
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 300
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	query := fmt.Sprintf("SELECT %s FROM jobs %s ORDER BY %s LIMIT ? OFFSET ?", jobSelectColumns, where, orderBy)
+	args = append(args, limit, offset)
+	rows, err := s.DB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []model.JobRow
+	for rows.Next() {
+		j, err := ScanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountJobs(f ListJobsFilter) (int, error) {
+	where, args := buildWhere(f)
+	var n int
+	err := s.DB.QueryRow("SELECT COUNT(*) FROM jobs "+where, args...).Scan(&n)
+	return n, err
+}
+
+func (s *Store) ListJobsPage(f ListJobsFilter) ([]model.JobRow, int, error) {
+	items, err := s.ListJobs(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	total, err := s.CountJobs(f)
+	if err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+func (s *Store) GetTabCounts() (map[model.TabKey]int, error) {
+	counts, err := s.StatusCounts()
+	if err != nil {
+		return nil, err
+	}
+	total := 0
+	for _, n := range counts {
+		total += n
+	}
+	out := make(map[model.TabKey]int, len(model.Tabs))
+	for _, tab := range model.Tabs {
+		if tab.Key == model.TabAll {
+			out[tab.Key] = total
+			continue
+		}
+		sum := 0
+		for _, st := range tab.Statuses {
+			sum += counts[string(st)]
+		}
+		out[tab.Key] = sum
+	}
+	return out, nil
+}
+
+func (s *Store) GetRelatedCompanyJobs(companyNorm string, excludeID int64) (prior []model.RelatedJob, open []model.RelatedJob, err error) {
+	rows, err := s.DB.Query(
+		`SELECT id, title, status, score, applied_at, updated_at, first_seen
+		 FROM jobs
+		 WHERE company_norm = ? AND id != ? AND status != 'skipped'
+		 ORDER BY COALESCE(applied_at, updated_at) DESC, id DESC
+		 LIMIT 50`,
+		companyNorm, excludeID,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	prior = []model.RelatedJob{}
+	open = []model.RelatedJob{}
+	for rows.Next() {
+		var r model.RelatedJob
+		var st string
+		if err := rows.Scan(&r.ID, &r.Title, &st, &r.Score, &r.AppliedAt, &r.UpdatedAt, &r.FirstSeen); err != nil {
+			return nil, nil, err
+		}
+		r.Status = model.Status(st)
+		if model.IsAppliedStatus(r.Status) {
+			prior = append(prior, r)
+		} else if model.IsOpenStatus(r.Status) {
+			open = append(open, r)
+		}
+	}
+	return prior, open, rows.Err()
+}
+
+func (s *Store) GetCompanyFlags(companyNorms []string) (map[string]model.CompanyFlags, error) {
+	out := make(map[string]model.CompanyFlags)
+	seen := make(map[string]struct{}, len(companyNorms))
+	uniq := make([]any, 0, len(companyNorms))
+	for _, c := range companyNorms {
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			uniq = append(uniq, c)
+		}
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(uniq))
+	for i := range uniq {
+		ph[i] = "?"
+	}
+	query := fmt.Sprintf(
+		`SELECT company_norm,
+		        SUM(CASE WHEN status IN ('applied','interviewing','offer','rejected','ghosted','withdrawn') THEN 1 ELSE 0 END) AS prior,
+		        SUM(CASE WHEN status IN ('new','shortlisted') THEN 1 ELSE 0 END) AS open
+		 FROM jobs
+		 WHERE company_norm IN (%s)
+		 GROUP BY company_norm`,
+		strings.Join(ph, ","),
+	)
+	rows, err := s.DB.Query(query, uniq...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cn string
+		var f model.CompanyFlags
+		if err := rows.Scan(&cn, &f.Prior, &f.Open); err != nil {
+			return nil, err
+		}
+		out[cn] = f
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetJobDetail(id int64) (*model.JobDetail, error) {
+	job, err := s.GetJob(id)
+	if err != nil || job == nil {
+		return nil, err
+	}
+	evRows, err := s.DB.Query(
+		"SELECT id, job_id, at, kind, actor, detail FROM events WHERE job_id = ? ORDER BY at DESC, id DESC",
+		id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer evRows.Close()
+	events := []model.JobEvent{}
+	for evRows.Next() {
+		var e model.JobEvent
+		if err := evRows.Scan(&e.ID, &e.JobID, &e.At, &e.Kind, &e.Actor, &e.Detail); err != nil {
+			return nil, err
+		}
+		events = append(events, e)
+	}
+	if err := evRows.Err(); err != nil {
+		return nil, err
+	}
+
+	sRows, err := s.DB.Query(
+		"SELECT id, job_id, source, url, external_id, seen_at FROM sightings WHERE job_id = ? ORDER BY seen_at DESC",
+		id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer sRows.Close()
+	sightings := []model.Sighting{}
+	for sRows.Next() {
+		var sg model.Sighting
+		if err := sRows.Scan(&sg.ID, &sg.JobID, &sg.Source, &sg.URL, &sg.ExternalID, &sg.SeenAt); err != nil {
+			return nil, err
+		}
+		sightings = append(sightings, sg)
+	}
+	if err := sRows.Err(); err != nil {
+		return nil, err
+	}
+
+	return &model.JobDetail{
+		JobRow:    *job,
+		Triage:    ParseTriageJSON(job.TriageJSON),
+		Events:    events,
+		Sightings: sightings,
+	}, nil
+}
+
+func (s *Store) GetStats() (model.PipelineStats, error) {
+	rawCounts, err := s.StatusCounts()
+	if err != nil {
+		return model.PipelineStats{}, err
+	}
+	counts := make(map[model.Status]int, len(model.AllStatuses))
+	for _, st := range model.AllStatuses {
+		counts[st] = 0
+	}
+	total := 0
+	for k, v := range rawCounts {
+		if model.IsValidStatus(k) {
+			counts[model.Status(k)] = v
+		}
+		total += v
+	}
+	since7d := time.Now().UTC().AddDate(0, 0, -7).Format("2006-01-02T15:04:05.000Z")
+	var applied7d, added7d, triaged int
+	if err := s.DB.QueryRow("SELECT COUNT(*) FROM jobs WHERE applied_at >= ?", since7d).Scan(&applied7d); err != nil {
+		return model.PipelineStats{}, err
+	}
+	if err := s.DB.QueryRow("SELECT COUNT(*) FROM jobs WHERE first_seen >= ?", since7d).Scan(&added7d); err != nil {
+		return model.PipelineStats{}, err
+	}
+	if err := s.DB.QueryRow("SELECT COUNT(*) FROM jobs WHERE score IS NOT NULL").Scan(&triaged); err != nil {
+		return model.PipelineStats{}, err
+	}
+	var avg sql.NullFloat64
+	if err := s.DB.QueryRow("SELECT AVG(score) FROM jobs WHERE status = 'shortlisted' AND score IS NOT NULL").Scan(&avg); err != nil {
+		return model.PipelineStats{}, err
+	}
+	var avgPtr *int
+	if avg.Valid {
+		v := int(math.Round(avg.Float64))
+		avgPtr = &v
+	}
+	return model.PipelineStats{
+		Counts:            counts,
+		Total:             total,
+		AppliedLast7Days:  applied7d,
+		AddedLast7Days:    added7d,
+		TriagedCount:      triaged,
+		AvgShortlistScore: avgPtr,
+	}, nil
+}
+
+type CreateManualJobInput struct {
+	URL            string
+	Title          string
+	Company        string
+	Location       string
+	Remote         string
+	SalaryMin      *float64
+	SalaryMax      *float64
+	SalaryCurrency string
+	SalaryPeriod   string
+	Description    string
+	Status         model.Status
+}
+
+func (s *Store) CreateManualJob(in CreateManualJobInput) (id int64, merged bool, err error) {
+	urlRaw := strings.TrimSpace(in.URL)
+	title := normalize.TruncateRunes(strings.TrimSpace(in.Title), 300)
+	company := normalize.TruncateRunes(strings.TrimSpace(in.Company), 200)
+	if urlRaw == "" || title == "" || company == "" {
+		return 0, false, errors.New("url, title, and company are required")
+	}
+	if normalize.SafeHTTPURL(urlRaw) == "" {
+		return 0, false, errors.New("url must be an http(s) URL")
+	}
+
+	canonURL := normalize.CanonicalURL(urlRaw)
+	companyNorm := normalize.NormCompany(company)
+	titleNorm := normalize.NormTitle(title)
+	loc := strings.TrimSpace(in.Location)
+	if len([]rune(loc)) > 200 {
+		loc = string([]rune(loc)[:200])
+	}
+	locNorm := normalize.NormLocation(loc)
+	fp := normalize.Fingerprint(companyNorm, titleNorm, locNorm)
+
+	remote := model.RemoteMode(in.Remote)
+	if !model.IsValidRemote(string(remote)) {
+		remote = normalize.DetectRemote(loc, title)
+	}
+	domain := normalize.EmployerDomainFromURL(canonURL)
+	desc := strings.TrimSpace(in.Description)
+	if len([]rune(desc)) > 40000 {
+		desc = string([]rune(desc)[:40000])
+	}
+	salCur := strings.ToUpper(strings.TrimSpace(in.SalaryCurrency))
+	if len(salCur) > 3 {
+		salCur = salCur[:3]
+	}
+	now := NowISO()
+
+	err = s.WithTx(func(tx *sql.Tx) error {
+		var existingID int64
+		err := tx.QueryRow("SELECT job_id FROM sightings WHERE url = ? LIMIT 1", canonURL).Scan(&existingID)
+		if errors.Is(err, sql.ErrNoRows) {
+			err = tx.QueryRow("SELECT id FROM jobs WHERE fingerprint = ? LIMIT 1", fp).Scan(&existingID)
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if existingID > 0 {
+			_, err = tx.Exec(
+				`UPDATE jobs
+				 SET last_seen = ?, updated_at = ?,
+				     description = COALESCE(description, ?),
+				     location = COALESCE(location, ?),
+				     salary_min = COALESCE(salary_min, ?),
+				     salary_max = COALESCE(salary_max, ?),
+				     salary_currency = COALESCE(salary_currency, ?),
+				     salary_period = COALESCE(salary_period, ?)
+				 WHERE id = ?`,
+				now, now, nullStr(desc), nullStr(loc), in.SalaryMin, in.SalaryMax, nullStr(salCur), nullStr(in.SalaryPeriod), existingID,
+			)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(
+				"INSERT OR IGNORE INTO sightings (job_id, source, url, seen_at) VALUES (?, 'manual', ?, ?)",
+				existingID, canonURL, now,
+			); err != nil {
+				return err
+			}
+			id = existingID
+			merged = true
+			return nil
+		}
+
+		initStatus := in.Status
+		if initStatus == "" {
+			initStatus = model.StatusNew
+		}
+		if !model.IsValidStatus(string(initStatus)) {
+			return fmt.Errorf("invalid status %q", initStatus)
+		}
+		var appliedAt any
+		if initStatus == model.StatusApplied {
+			appliedAt = now
+		}
+		res, err := tx.Exec(
+			`INSERT INTO jobs (
+			   fingerprint, company, company_norm, title, title_norm, location, location_norm, remote, description,
+			   salary_min, salary_max, salary_currency, salary_period, company_domain, primary_url,
+			   posted_at, first_seen, last_seen, status, applied_at, updated_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			fp, company, companyNorm, title, titleNorm, nullStr(loc), locNorm, string(remote), nullStr(desc),
+			in.SalaryMin, in.SalaryMax, nullStr(salCur), nullStr(in.SalaryPeriod), nullStr(domain), canonURL,
+			now, now, now, string(initStatus), appliedAt, now,
+		)
+		if err != nil {
+			return err
+		}
+		newID, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(
+			"INSERT OR IGNORE INTO sightings (job_id, source, url, seen_at) VALUES (?, 'manual', ?, ?)",
+			newID, canonURL, now,
+		); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(
+			"INSERT INTO events (job_id, at, kind, actor, detail) VALUES (?, ?, 'status', 'you', ?)",
+			newID, now, fmt.Sprintf("added manually (%s)", initStatus),
+		); err != nil {
+			return err
+		}
+		id = newID
+		merged = false
+		return nil
+	})
+	return id, merged, err
+}
+
+func (s *Store) RenderShortlistMarkdown() (string, error) {
+	rows, err := s.ListJobs(ListJobsFilter{
+		Status: model.StatusShortlisted,
+		Sort:   SortScore,
+		Limit:  500,
+	})
+	if err != nil {
+		return "", err
+	}
+	esc := func(v string) string { return strings.ReplaceAll(v, "|", `\|`) }
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Shortlist — %s\n\n", time.Now().UTC().Format("2006-01-02"))
+	b.WriteString("| # | Score | Company | Role | Location | Why |\n")
+	b.WriteString("|---|---|---|---|---|---|\n")
+	for _, j := range rows {
+		scoreStr := "–"
+		if j.Score != nil {
+			scoreStr = fmt.Sprintf("%d", *j.Score)
+		}
+		loc := ""
+		if j.Location != nil {
+			loc = *j.Location
+		}
+		if j.Remote != nil && *j.Remote != "" && *j.Remote != string(model.RemoteUnknown) {
+			if loc != "" {
+				loc += " "
+			}
+			loc += "(" + *j.Remote + ")"
+		}
+		oneLiner := ""
+		if tr := ParseTriageJSON(j.TriageJSON); tr != nil {
+			oneLiner = tr.OneLiner
+		}
+		fmt.Fprintf(&b, "| %d | %s | %s | [%s](%s) | %s | %s |\n",
+			j.ID, scoreStr, esc(j.Company), esc(j.Title), j.PrimaryURL, esc(loc), esc(oneLiner))
+	}
+	b.WriteString("\n")
+	return b.String(), nil
+}
+
+func nullStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}

@@ -1,0 +1,23 @@
+# Binaries & build output
+/bin/
+/dist/
+/jobhunt
+/jobhunt.exe
+
+# User config & runtime data (keep personal job search state out of git)
+/config/*.jsonc
+!/config/*.example.jsonc
+/config/cv.md
+/data/
+
+# Frontend build deps & artifacts (dist/ is built before go build)
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+*.tsbuildinfo
+
+# Secrets & OS junk
+*.env
+.env*
+.DS_Store
+Thumbs.db

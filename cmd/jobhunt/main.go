@@ -1,0 +1,788 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	jobhunt "github.com/moroz/reverse-ats"
+	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/inbox"
+	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/model"
+	"github.com/moroz/reverse-ats/internal/server"
+	"github.com/moroz/reverse-ats/internal/store"
+	"github.com/moroz/reverse-ats/internal/triage"
+	"github.com/moroz/reverse-ats/web"
+)
+
+var version = "0.1.0"
+
+const helpText = `jobhunt — local-first reverse ATS (single-binary Go CLI + web UI)
+
+Pipeline
+  init                              create config/*.jsonc, prompts/triage.md, data/, secrets.env, and DB
+  run [--limit N] [--no-mark]       ingest → prefilter → triage → shortlist
+  ingest [file.jsonl | - ...]       ingest data/raw/*.jsonl, explicit files, or stdin ('-')
+  dedup                             re-run fuzzy duplicate merge across the DB
+  prefilter [--all]                 deterministic hard rules from config/profile.jsonc
+  triage [--limit N]                LLM scoring using config/llm.jsonc
+  triage export [--limit N] [--json]   agent mode: write a batch file for an external agent to score
+  triage import <results.json>      import scored JSON array from agent mode
+  shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
+
+CRM & Web UI
+  crm [--host 127.0.0.1] [--port 4321]   serve the embedded reverse-ATS web UI + JSON API
+  serve [--host ...] [--port ...]        alias for crm
+  list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
+  show <id> [--json]
+  add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
+  applied <id> [<id> ...] [--note "..."]
+  status <id> <status> [--note "..."]    statuses: new, skipped, shortlisted, applied, interviewing, offer, rejected, ghosted, withdrawn, closed
+  note <id> <text...>
+  stats [--json]
+
+Inbox
+  inbox [--since DAYS] [--dry-run] [--llm-verify] [--json]
+                                    privacy-gated, read-only JMAP/IMAP scan for rejections and interview invites
+
+Other
+  version                           print version
+  help                              show this help
+`
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Print(helpText)
+		return nil
+	}
+	cmd := args[0]
+	rest := args[1:]
+
+	switch cmd {
+	case "version", "--version", "-v":
+		fmt.Printf("jobhunt %s\n", version)
+		return nil
+	case "init":
+		return cmdInit()
+	}
+
+	paths := config.ResolvePaths()
+	st, err := store.Open(store.OpenOptions{DefaultPath: paths.DBPath})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	switch cmd {
+	case "ingest":
+		return cmdIngest(st, paths, rest)
+	case "dedup":
+		merged, err := ingest.DedupPass(st)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("merged %d duplicate(s)\n", merged)
+		return nil
+	case "prefilter":
+		return cmdPrefilter(st, paths, rest)
+	case "triage":
+		return cmdTriage(ctx, st, paths, rest)
+	case "shortlist":
+		return cmdShortlist(st, paths, rest)
+	case "run":
+		return cmdRun(ctx, st, paths, rest)
+	case "list":
+		return cmdList(st, rest)
+	case "show":
+		return cmdShow(st, rest)
+	case "add":
+		return cmdAdd(st, rest)
+	case "applied":
+		return cmdApplied(st, rest)
+	case "status":
+		return cmdStatus(st, rest)
+	case "note":
+		return cmdNote(st, rest)
+	case "stats":
+		return cmdStats(st, rest)
+	case "inbox":
+		return cmdInbox(ctx, st, paths, rest)
+	case "crm", "serve":
+		return cmdCRM(ctx, st, paths, rest)
+	default:
+		fmt.Print(helpText)
+		return fmt.Errorf("unknown command %q", cmd)
+	}
+}
+
+func cmdInit() error {
+	paths := config.ResolvePaths()
+	for _, dir := range []string{paths.ConfigDir, paths.RawDir, paths.PromptDir, filepath.Join(paths.Home, "schemas")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+
+	writeIfMissing := func(dst string, data []byte, label string) error {
+		if _, err := os.Stat(dst); err == nil {
+			return nil
+		}
+		if err := os.WriteFile(dst, data, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "created %s\n", label)
+		return nil
+	}
+
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "profile.jsonc"), jobhunt.ProfileExampleJSONC, "config/profile.jsonc"); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "llm.jsonc"), jobhunt.LLMExampleJSONC, "config/llm.jsonc"); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "inbox.jsonc"), jobhunt.InboxExampleJSONC, "config/inbox.jsonc"); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(paths.PromptDir, "triage.md"), []byte(jobhunt.DefaultTriagePrompt), "prompts/triage.md"); err != nil {
+		return err
+	}
+	if err := writeIfMissing(filepath.Join(paths.Home, "schemas", "job.schema.json"), jobhunt.JobSchemaJSON, "schemas/job.schema.json"); err != nil {
+		return err
+	}
+
+	secretsPath := config.SecretsPath()
+	if _, err := os.Stat(secretsPath); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(secretsPath), 0o700); err != nil {
+			return err
+		}
+		tmpl := `# jobhunt secrets: keep OUT of your repo and out of reach of agents
+# Option A — Fastmail JMAP (recommended: Read-only Mail API token):
+# FASTMAIL_API_TOKEN=fmu1-...
+# Option B — IMAP (Fastmail: imap.fastmail.com, Gmail: imap.gmail.com):
+# IMAP_HOST=imap.fastmail.com
+# IMAP_USER=you@example.com
+# IMAP_PASSWORD=<app password>
+# IMAP_MAILBOXES=INBOX,Archive
+# INBOX_ALIAS_DOMAIN=example.dev
+# ANTHROPIC_API_KEY=
+# OPENAI_API_KEY=
+`
+		if err := os.WriteFile(secretsPath, []byte(tmpl), 0o600); err != nil {
+			return err
+		}
+		_ = os.Chmod(secretsPath, 0o600)
+		fmt.Fprintf(os.Stderr, "created %s (chmod 600)\n", secretsPath)
+	}
+
+	st, err := store.Open(store.OpenOptions{DefaultPath: paths.DBPath})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if st.Backend == store.BackendTurso {
+		if err := st.EnsureSchema(); err != nil {
+			return err
+		}
+	}
+	fmt.Println("Ready. Edit config/profile.jsonc and config/llm.jsonc, drop JSONL files into data/raw/, then run: jobhunt run")
+	return nil
+}
+
+func cmdIngest(st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("ingest", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	stats, err := ingest.IngestFiles(st, paths.RawDir, fs.Args())
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(stats)
+	} else {
+		fmt.Printf("ingested %d file(s): +%d new, %d duplicates merged, %d invalid\n", stats.Files, stats.Inserted, stats.Merged, stats.Invalid)
+	}
+	for i, e := range stats.Errors {
+		if i >= 10 {
+			break
+		}
+		fmt.Fprintf(os.Stderr, "  ! %s\n", e)
+	}
+	return nil
+}
+
+func cmdPrefilter(st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("prefilter", flag.ContinueOnError)
+	all := fs.Bool("all", false, "re-run on all new jobs")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	p, err := config.LoadProfile(paths)
+	if err != nil {
+		return err
+	}
+	res, err := triage.RunPrefilter(st, p, *all)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(res)
+	} else {
+		fmt.Printf("prefilter: %d pass, %d skipped\n", res.Passed, res.Failed)
+	}
+	return nil
+}
+
+func cmdTriage(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	if len(args) > 0 && args[0] == "export" {
+		fs := flag.NewFlagSet("triage export", flag.ContinueOnError)
+		limit := fs.Int("limit", 25, "max postings")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
+			return err
+		}
+		p, err := config.LoadProfile(paths)
+		if err != nil {
+			return err
+		}
+		res, err := triage.ExportBatch(st, paths, p, *limit)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(res)
+			return nil
+		}
+		if res.Count == 0 {
+			fmt.Println("Nothing to triage.")
+			return nil
+		}
+		fmt.Printf("Wrote %d postings to %s\nScore them, write %s, then: jobhunt triage import %s\n", res.Count, res.File, res.ResultsFile, res.ResultsFile)
+		return nil
+	}
+	if len(args) > 0 && args[0] == "import" {
+		if len(args) < 2 {
+			return errors.New("usage: jobhunt triage import <results.json>")
+		}
+		p, err := config.LoadProfile(paths)
+		if err != nil {
+			return err
+		}
+		res, err := triage.ImportResults(st, p, args[1], "agent")
+		if err != nil {
+			return err
+		}
+		fmt.Printf("imported %d\n", res.Imported)
+		for _, e := range res.Errors {
+			fmt.Fprintf(os.Stderr, "  ! %s\n", e)
+		}
+		return nil
+	}
+
+	fs := flag.NewFlagSet("triage", flag.ContinueOnError)
+	limit := fs.Int("limit", 100, "max postings")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	p, err := config.LoadProfile(paths)
+	if err != nil {
+		return err
+	}
+	cfg, err := config.LoadLLM(paths)
+	if err != nil {
+		return err
+	}
+	if cfg.Provider == "agent" {
+		fmt.Println(`provider is "agent": run "jobhunt triage export"`)
+		return nil
+	}
+	res, err := triage.RunTriage(ctx, st, paths, p, cfg, *limit)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("triaged %d, failed %d\n", res.Done, res.Failed)
+	return nil
+}
+
+func cmdShortlist(st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("shortlist", flag.ContinueOnError)
+	n := fs.Int("n", 0, "shortlist size")
+	noMark := fs.Bool("no-mark", false, "do not mark new jobs as shortlisted")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	p := config.LoadProfileOptional(paths)
+	size := *n
+	if size <= 0 {
+		size = p.EffectiveShortlistSize()
+	}
+	rows, err := triage.Shortlist(st, paths, size, !*noMark)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(rows)
+	} else {
+		printJobs(rows)
+	}
+	fmt.Fprintf(os.Stderr, "→ %s\n", filepath.Join(paths.DataDir, "shortlist.md"))
+	return nil
+}
+
+func cmdRun(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	limit := fs.Int("limit", 100, "max postings to triage")
+	noMark := fs.Bool("no-mark", false, "do not mark shortlisted jobs")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	p, err := config.LoadProfile(paths)
+	if err != nil {
+		return err
+	}
+	ing, err := ingest.IngestFiles(st, paths.RawDir, nil)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "ingest: +%d new, %d merged\n", ing.Inserted, ing.Merged)
+	pf, err := triage.RunPrefilter(st, p, false)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "prefilter: %d pass, %d skipped\n", pf.Passed, pf.Failed)
+
+	cfg, err := config.LoadLLM(paths)
+	if err != nil {
+		return err
+	}
+	if cfg.Provider == "agent" {
+		expLimit := *limit
+		if expLimit == 100 {
+			expLimit = 40
+		}
+		r, err := triage.ExportBatch(st, paths, p, expLimit)
+		if err != nil {
+			return err
+		}
+		if r.Count == 0 {
+			fmt.Println("Nothing new to triage.")
+		} else {
+			fmt.Printf("AGENT ACTION NEEDED: score %s → %s, then: jobhunt triage import %s && jobhunt shortlist\n", r.File, r.ResultsFile, r.ResultsFile)
+		}
+		return nil
+	}
+	tr, err := triage.RunTriage(ctx, st, paths, p, cfg, *limit)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "triage: %d scored, %d failed\n", tr.Done, tr.Failed)
+	rows, err := triage.Shortlist(st, paths, p.EffectiveShortlistSize(), !*noMark)
+	if err != nil {
+		return err
+	}
+	printJobs(rows)
+	return nil
+}
+
+func cmdList(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("list", flag.ContinueOnError)
+	statusStr := fs.String("status", "", "comma-separated status filter")
+	minScore := fs.Int("min", 0, "minimum triage score")
+	limit := fs.Int("limit", 50, "max rows")
+	asJSON := fs.Bool("json", false, "output JSON")
+	fields := fs.String("fields", "", "comma-separated JSON fields")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+
+	var statuses []model.Status
+	if *statusStr != "" {
+		for _, s := range strings.Split(*statusStr, ",") {
+			s = strings.TrimSpace(s)
+			if s != "" {
+				statuses = append(statuses, model.Status(s))
+			}
+		}
+	}
+	rows, err := st.ListJobs(store.ListJobsFilter{
+		Statuses: statuses,
+		MinScore: *minScore,
+		Sort:     store.SortScore,
+		Dir:      store.DirDesc,
+		Limit:    *limit,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		if *fields != "" {
+			want := strings.Split(*fields, ",")
+			out := make([]map[string]any, len(rows))
+			for i, r := range rows {
+				b, _ := json.Marshal(r)
+				var full map[string]any
+				_ = json.Unmarshal(b, &full)
+				m := make(map[string]any, len(want))
+				for _, k := range want {
+					k = strings.TrimSpace(k)
+					if k == "url" {
+						m["url"] = r.PrimaryURL
+					} else {
+						m[k] = full[k]
+					}
+				}
+				out[i] = m
+			}
+			printJSON(out)
+			return nil
+		}
+		for i := range rows {
+			rows[i].Description = nil
+		}
+		printJSON(rows)
+		return nil
+	}
+	printJobs(rows)
+	return nil
+}
+
+func cmdShow(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("show", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: jobhunt show <id> [--json]")
+	}
+	id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("invalid job id %q", fs.Arg(0))
+	}
+	d, err := st.GetJobDetail(id)
+	if err != nil {
+		return err
+	}
+	if d == nil {
+		return fmt.Errorf("no job #%d", id)
+	}
+	if *asJSON {
+		printJSON(d)
+		return nil
+	}
+	loc, rem := "", ""
+	if d.Location != nil {
+		loc = *d.Location
+	}
+	if d.Remote != nil {
+		rem = *d.Remote
+	}
+	scoreStr := "–"
+	if d.Score != nil {
+		scoreStr = strconv.Itoa(*d.Score)
+	}
+	fmt.Printf("#%d %s — %s\n%s %s\n%s\nstatus: %s  score: %s\n\n",
+		d.ID, d.Title, d.Company, loc, rem, d.PrimaryURL, d.Status, scoreStr)
+	if d.Triage != nil {
+		printJSON(d.Triage)
+	}
+	for i := len(d.Events) - 1; i >= 0; i-- {
+		e := d.Events[i]
+		ts := e.At
+		if len(ts) > 16 {
+			ts = ts[:16]
+		}
+		fmt.Printf("%s %s: %s\n", ts, e.Actor, e.Detail)
+	}
+	return nil
+}
+
+func cmdAdd(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("add", flag.ContinueOnError)
+	rawURL := fs.String("url", "", "posting URL (required)")
+	company := fs.String("company", "", "company name (required)")
+	title := fs.String("title", "", "job title (required)")
+	location := fs.String("location", "", "location")
+	remote := fs.String("remote", "", "remote | hybrid | onsite | unknown")
+	status := fs.String("status", "shortlisted", "initial status")
+	desc := fs.String("description", "", "job description")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	id, merged, err := st.CreateManualJob(store.CreateManualJobInput{
+		URL:         *rawURL,
+		Company:     *company,
+		Title:       *title,
+		Location:    *location,
+		Remote:      *remote,
+		Status:      model.Status(*status),
+		Description: *desc,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(map[string]any{"id": id, "merged": merged})
+		return nil
+	}
+	if merged {
+		fmt.Printf("merged into existing job #%d\n", id)
+	} else {
+		fmt.Printf("added job #%d\n", id)
+	}
+	return nil
+}
+
+func cmdApplied(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("applied", flag.ContinueOnError)
+	note := fs.String("note", "", "optional note")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() == 0 {
+		return errors.New("usage: jobhunt applied <id> [<id> ...] [--note \"...\"]")
+	}
+	var ids []string
+	for _, a := range fs.Args() {
+		id, err := strconv.ParseInt(a, 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid id %q", a)
+		}
+		if err := st.SetStatus(id, model.StatusApplied, "cli", *note); err != nil {
+			return err
+		}
+		ids = append(ids, a)
+	}
+	fmt.Printf("marked applied: %s\n", strings.Join(ids, ", "))
+	return nil
+}
+
+func cmdStatus(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	note := fs.String("note", "", "optional note")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return errors.New("usage: jobhunt status <id> <status> [--note \"...\"]")
+	}
+	id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("invalid id %q", fs.Arg(0))
+	}
+	status := model.Status(fs.Arg(1))
+	if err := st.SetStatus(id, status, "cli", *note); err != nil {
+		return err
+	}
+	fmt.Printf("#%d → %s\n", id, status)
+	return nil
+}
+
+func cmdNote(st *store.Store, args []string) error {
+	if len(args) < 2 {
+		return errors.New("usage: jobhunt note <id> <text...>")
+	}
+	id, err := strconv.ParseInt(args[0], 10, 64)
+	if err != nil || id <= 0 {
+		return fmt.Errorf("invalid id %q", args[0])
+	}
+	if err := st.AddJobNote(id, strings.Join(args[1:], " "), "cli"); err != nil {
+		return err
+	}
+	fmt.Println("noted")
+	return nil
+}
+
+func cmdStats(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	_ = fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	counts, err := st.StatusCounts()
+	if err != nil {
+		return err
+	}
+	printJSON(counts)
+	return nil
+}
+
+func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
+	since := fs.Int("since", 60, "lookback days")
+	dryRun := fs.Bool("dry-run", false, "do not mutate DB")
+	llmVerify := fs.Bool("llm-verify", false, "verify ambiguous matched emails with LLM")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	cfg, err := config.LoadInbox(paths)
+	if err != nil {
+		return err
+	}
+	var llmCfg *config.LLMConfig
+	if *llmVerify {
+		l, err := config.LoadLLM(paths)
+		if err != nil {
+			return err
+		}
+		llmCfg = &l
+	}
+	res, err := inbox.Scan(ctx, st, inbox.ScanOptions{
+		InboxConfig: cfg,
+		SinceDays:   *since,
+		DryRun:      *dryRun,
+		LLM:         llmCfg,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(res)
+		return nil
+	}
+	hdrs := "From only"
+	if res.AliasMatching {
+		hdrs = "From/To routing headers only"
+	}
+	dryNote := ""
+	if *dryRun {
+		dryNote = " (dry run: DB unchanged)"
+	}
+	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s\n",
+		res.Scanned, hdrs, res.Provider, res.Related, dryNote)
+	for _, m := range res.Matches {
+		d := m.ReceivedAt
+		if len(d) >= 10 {
+			d = d[:10]
+		}
+		fmt.Printf("  #%d %s — %s: %s (%s) %s  %q\n", m.JobID, m.Company, m.Title, m.Label, m.Confidence, d, m.Evidence)
+	}
+	return nil
+}
+
+func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("crm", flag.ContinueOnError)
+	host := fs.String("host", "127.0.0.1", "bind host")
+	port := fs.Int("port", 4321, "bind port")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	distFS, err := web.Dist()
+	if err != nil {
+		return fmt.Errorf("embedded web UI: %w", err)
+	}
+	prof := config.LoadProfileOptional(paths)
+	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	srv := server.New(st, server.Options{
+		Host:         *host,
+		Port:         actualPort,
+		CVNamePrefix: prof.EffectiveCVPrefix(),
+		Version:      version,
+		StaticFS:     distFS,
+	})
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	fmt.Fprintf(os.Stderr, "jobhunt CRM on http://%s:%d  (backend: %s, Ctrl+C to stop)\n", *host, actualPort, st.Backend)
+
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	err = httpSrv.Serve(ln)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func printJobs(rows []model.JobRow) {
+	if len(rows) == 0 {
+		fmt.Println("(none)")
+		return
+	}
+	for _, j := range rows {
+		scoreStr := "–"
+		if j.Score != nil {
+			scoreStr = strconv.Itoa(*j.Score)
+		}
+		loc := ""
+		if j.Location != nil && *j.Location != "" {
+			loc = "  [" + *j.Location + "]"
+		}
+		fmt.Printf("#%-5d %3s  %-12s %s — %s%s\n", j.ID, scoreStr, j.Status, j.Company, j.Title, loc)
+	}
+}
+
+func printJSON(v any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(v)
+}
+
+// parseFlexibleFlags lets flags appear before OR after positional arguments (like Node's parseArgs).
+func parseFlexibleFlags(fs *flag.FlagSet, args []string) error {
+	var flags, positionals []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positionals = append(positionals, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			name := strings.TrimLeft(a, "-")
+			if !strings.Contains(name, "=") {
+				if f := fs.Lookup(name); f != nil {
+					if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flags = append(flags, args[i])
+						}
+					}
+				}
+			}
+		} else {
+			positionals = append(positionals, a)
+		}
+	}
+	reordered := append(flags, positionals...)
+	return fs.Parse(reordered)
+}

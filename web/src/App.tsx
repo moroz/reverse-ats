@@ -1,0 +1,176 @@
+import { useEffect, useMemo, useState } from "react";
+import { ArrowLeft } from "lucide-react";
+import { Header } from "@/components/Header";
+import { JobDetailPanel } from "@/components/JobDetail";
+import { PipelineBoard } from "@/components/PipelineBoard";
+import { useToast } from "@/components/Toast";
+import { Workbench } from "@/components/Workbench";
+import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { api } from "@/lib/api";
+import { parseFilters } from "@/lib/params";
+import { Link, RouterProvider, useRouter } from "@/lib/router";
+import { ThemeProvider } from "@/lib/theme";
+import type { JobDetailView, JobsPageResponse, MetaResponse, PipelineResponse, StatsResponse, TabKey } from "@/lib/types";
+
+const EMPTY_TABS: Record<TabKey, number> = {
+  shortlisted: 0,
+  review: 0,
+  active: 0,
+  rejected: 0,
+  skipped: 0,
+  all: 0,
+};
+
+function WorkbenchPage({ stats, cvNamePrefix }: { stats: StatsResponse | null; cvNamePrefix: string }) {
+  const { search, searchParams, refreshTick } = useRouter();
+  const toast = useToast();
+  const filters = useMemo(() => parseFilters(searchParams), [searchParams]);
+  const [page, setPage] = useState<JobsPageResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .jobs(search)
+      .then((res) => !cancelled && setPage(res))
+      .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
+    return () => {
+      cancelled = true;
+    };
+  }, [search, refreshTick, toast]);
+
+  return (
+    <Workbench
+      items={page?.items ?? []}
+      total={page?.total ?? 0}
+      tabCounts={stats?.tabs ?? EMPTY_TABS}
+      filters={filters}
+      cvNamePrefix={cvNamePrefix}
+    />
+  );
+}
+
+function PipelinePage() {
+  const { searchParams, refreshTick } = useRouter();
+  const toast = useToast();
+  const showClosed = searchParams.get("closed") === "1" || searchParams.get("closed") === "true";
+  const [data, setData] = useState<PipelineResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .pipeline(showClosed)
+      .then((res) => !cancelled && setData(res))
+      .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
+    return () => {
+      cancelled = true;
+    };
+  }, [showClosed, refreshTick, toast]);
+
+  if (!data) {
+    return (
+      <div className="flex gap-3 p-4">
+        <Skeleton className="h-96 w-80 rounded-xl" />
+        <Skeleton className="h-96 w-80 rounded-xl" />
+        <Skeleton className="h-96 w-80 rounded-xl" />
+      </div>
+    );
+  }
+  return <PipelineBoard columns={data.columns} showClosed={data.showClosed} />;
+}
+
+function JobPage({ id, cvNamePrefix }: { id: number; cvNamePrefix: string }) {
+  const { refreshTick } = useRouter();
+  const [job, setJob] = useState<JobDetailView | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setError(null);
+    api
+      .job(id)
+      .then((res) => !cancelled && setJob(res))
+      .catch((e) => !cancelled && setError(e instanceof Error ? e.message : String(e)));
+    return () => {
+      cancelled = true;
+    };
+  }, [id, refreshTick]);
+
+  return (
+    <main id="main" tabIndex={-1} className="h-full overflow-y-auto outline-none">
+      <div className="mx-auto max-w-4xl">
+        <div className="flex items-center gap-2 px-5 pt-4">
+          <Button variant="ghost" size="sm" asChild>
+            <Link href="/">
+              <ArrowLeft className="size-3.5" aria-hidden /> Back to workbench
+            </Link>
+          </Button>
+        </div>
+        {error ? (
+          <div className="p-5 text-sm text-destructive">{error}</div>
+        ) : job && job.id === id ? (
+          <JobDetailPanel job={job} cvNamePrefix={cvNamePrefix} headingLevel={1} />
+        ) : (
+          <div className="space-y-4 p-5">
+            <Skeleton className="h-12 w-64" />
+            <Skeleton className="h-40 w-full" />
+          </div>
+        )}
+      </div>
+    </main>
+  );
+}
+
+function Shell() {
+  const { pathname, refreshTick } = useRouter();
+  const [stats, setStats] = useState<StatsResponse | null>(null);
+  const [meta, setMeta] = useState<MetaResponse | null>(null);
+
+  useEffect(() => {
+    api.meta().then(setMeta).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .stats()
+      .then((s) => !cancelled && setStats(s))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick]);
+
+  const cvNamePrefix = meta?.cvNamePrefix || "CV";
+  const jobMatch = pathname.match(/^\/jobs\/(\d+)$/);
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden">
+      <Header stats={stats} />
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {pathname.startsWith("/pipeline") ? (
+          <PipelinePage />
+        ) : jobMatch ? (
+          <JobPage id={Number(jobMatch[1])} cvNamePrefix={cvNamePrefix} />
+        ) : (
+          <WorkbenchPage stats={stats} cvNamePrefix={cvNamePrefix} />
+        )}
+      </div>
+      <Toaster richColors closeButton />
+    </div>
+  );
+}
+
+export function App() {
+  return (
+    <ThemeProvider>
+      <TooltipProvider delayDuration={300}>
+        <RouterProvider>
+          <Shell />
+        </RouterProvider>
+      </TooltipProvider>
+    </ThemeProvider>
+  );
+}

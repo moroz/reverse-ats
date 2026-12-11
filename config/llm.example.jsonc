@@ -1,0 +1,22 @@
+// Which model scores postings (and, only with --llm-verify, ambiguous matched emails).
+// Pick ONE provider block. API keys go in ~/.config/jobhunt/secrets.env, never here.
+{
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-5",
+  "apiKeyEnv": "ANTHROPIC_API_KEY",
+  "concurrency": 3,
+  "maxDescriptionChars": 7000
+
+  // OpenAI or any OpenAI-compatible server:
+  // "provider": "openai", "model": "gpt-4o-mini", "apiKeyEnv": "OPENAI_API_KEY"
+
+  // Fully local with Ollama (nothing leaves your machine):
+  // "provider": "openai", "baseUrl": "http://localhost:11434/v1", "model": "qwen3:14b", "concurrency": 1
+
+  // Any CLI that reads a prompt on stdin and prints the answer:
+  // "provider": "command", "command": ["ollama", "run", "qwen3:14b"]
+  // "provider": "command", "command": ["claude", "-p"]
+
+  // Let an external coding agent score batches via files:
+  // "provider": "agent"
+}

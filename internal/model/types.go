@@ -1,0 +1,306 @@
+package model
+
+import (
+	"fmt"
+	"math"
+)
+
+type RemoteMode string
+
+const (
+	RemoteRemote  RemoteMode = "remote"
+	RemoteHybrid  RemoteMode = "hybrid"
+	RemoteOnsite  RemoteMode = "onsite"
+	RemoteUnknown RemoteMode = "unknown"
+)
+
+func IsValidRemote(s string) bool {
+	switch RemoteMode(s) {
+	case RemoteRemote, RemoteHybrid, RemoteOnsite, RemoteUnknown:
+		return true
+	}
+	return false
+}
+
+type Status string
+
+const (
+	StatusNew          Status = "new"
+	StatusSkipped      Status = "skipped"
+	StatusShortlisted  Status = "shortlisted"
+	StatusApplied      Status = "applied"
+	StatusInterviewing Status = "interviewing"
+	StatusOffer        Status = "offer"
+	StatusRejected     Status = "rejected"
+	StatusGhosted      Status = "ghosted"
+	StatusWithdrawn    Status = "withdrawn"
+	StatusClosed       Status = "closed"
+)
+
+var AllStatuses = []Status{
+	StatusNew,
+	StatusSkipped,
+	StatusShortlisted,
+	StatusApplied,
+	StatusInterviewing,
+	StatusOffer,
+	StatusRejected,
+	StatusGhosted,
+	StatusWithdrawn,
+	StatusClosed,
+}
+
+func IsValidStatus(s string) bool {
+	for _, st := range AllStatuses {
+		if string(st) == s {
+			return true
+		}
+	}
+	return false
+}
+
+// AppliedStatuses are statuses indicating the user has actually submitted an application.
+var AppliedStatuses = []Status{
+	StatusApplied,
+	StatusInterviewing,
+	StatusOffer,
+	StatusRejected,
+	StatusGhosted,
+	StatusWithdrawn,
+}
+
+// OpenStatuses are statuses indicating a role is still active to consider.
+var OpenStatuses = []Status{
+	StatusNew,
+	StatusShortlisted,
+}
+
+func IsAppliedStatus(s Status) bool {
+	for _, st := range AppliedStatuses {
+		if st == s {
+			return true
+		}
+	}
+	return false
+}
+
+func IsOpenStatus(s Status) bool {
+	return s == StatusNew || s == StatusShortlisted
+}
+
+// StatusRank orders CRM progress when merging duplicate jobs.
+func StatusRank(s Status) int {
+	switch s {
+	case StatusClosed:
+		return 0
+	case StatusNew:
+		return 1
+	case StatusSkipped:
+		return 2
+	case StatusShortlisted:
+		return 3
+	case StatusApplied:
+		return 4
+	case StatusGhosted:
+		return 5
+	case StatusWithdrawn:
+		return 6
+	case StatusRejected:
+		return 7
+	case StatusInterviewing:
+		return 8
+	case StatusOffer:
+		return 9
+	default:
+		return -1
+	}
+}
+
+type TabKey string
+
+const (
+	TabShortlisted TabKey = "shortlisted"
+	TabReview      TabKey = "review"
+	TabActive      TabKey = "active"
+	TabRejected    TabKey = "rejected"
+	TabSkipped     TabKey = "skipped"
+	TabAll         TabKey = "all"
+)
+
+type TabDef struct {
+	Key      TabKey   `json:"key"`
+	Label    string   `json:"label"`
+	Statuses []Status `json:"statuses"`
+}
+
+var Tabs = []TabDef{
+	{Key: TabShortlisted, Label: "Shortlisted", Statuses: []Status{StatusShortlisted}},
+	{Key: TabReview, Label: "To review", Statuses: []Status{StatusNew, StatusShortlisted}},
+	{Key: TabActive, Label: "In progress", Statuses: []Status{StatusApplied, StatusInterviewing, StatusOffer}},
+	{Key: TabRejected, Label: "Rejected / Ghosted", Statuses: []Status{StatusRejected, StatusGhosted, StatusWithdrawn, StatusClosed}},
+	{Key: TabSkipped, Label: "Skipped", Statuses: []Status{StatusSkipped}},
+	{Key: TabAll, Label: "All", Statuses: AllStatuses},
+}
+
+func FindTab(key string) (TabDef, bool) {
+	for _, t := range Tabs {
+		if string(t.Key) == key {
+			return t, true
+		}
+	}
+	return TabDef{}, false
+}
+
+// RawJob is the JSONL ingestion contract honored by all external collectors.
+type RawJob struct {
+	Source         string   `json:"source"`
+	URL            string   `json:"url"`
+	Title          string   `json:"title"`
+	Company        string   `json:"company"`
+	ExternalID     string   `json:"externalId,omitempty"`
+	Location       string   `json:"location,omitempty"`
+	Remote         string   `json:"remote,omitempty"`
+	Description    string   `json:"description,omitempty"`
+	SalaryMin      *float64 `json:"salaryMin,omitempty"`
+	SalaryMax      *float64 `json:"salaryMax,omitempty"`
+	SalaryCurrency string   `json:"salaryCurrency,omitempty"`
+	SalaryPeriod   string   `json:"salaryPeriod,omitempty"`
+	PostedAt       string   `json:"postedAt,omitempty"`
+	CompanyDomain  string   `json:"companyDomain,omitempty"`
+	EmploymentType string   `json:"employmentType,omitempty"`
+	ScrapedAt      string   `json:"scrapedAt,omitempty"`
+}
+
+type TriageResult struct {
+	Score     int            `json:"score"`
+	Verdict   string         `json:"verdict"`
+	OneLiner  string         `json:"oneLiner"`
+	Subscores map[string]int `json:"subscores,omitempty"`
+	Pros      []string       `json:"pros,omitempty"`
+	Cons      []string       `json:"cons,omitempty"`
+	RedFlags  []string       `json:"redFlags,omitempty"`
+}
+
+type JobRow struct {
+	ID             int64   `json:"id"`
+	Fingerprint    string  `json:"fingerprint"`
+	Company        string  `json:"company"`
+	CompanyNorm    string  `json:"company_norm"`
+	Title          string  `json:"title"`
+	TitleNorm      string  `json:"title_norm"`
+	Location       *string `json:"location"`
+	LocationNorm   *string `json:"location_norm"`
+	Remote         *string `json:"remote"`
+	Description    *string `json:"description,omitempty"`
+	SalaryMin      *float64 `json:"salary_min"`
+	SalaryMax      *float64 `json:"salary_max"`
+	SalaryCurrency *string  `json:"salary_currency"`
+	SalaryPeriod   *string  `json:"salary_period"`
+	CompanyDomain  *string  `json:"company_domain"`
+	PrimaryURL     string   `json:"primary_url"`
+	PostedAt       *string  `json:"posted_at"`
+	FirstSeen      string   `json:"first_seen"`
+	LastSeen       string   `json:"last_seen"`
+	Status         Status   `json:"status"`
+	Prefilter      *string  `json:"prefilter"`
+	Score          *int     `json:"score"`
+	TriageJSON     *string  `json:"triage_json,omitempty"`
+	TriagedAt      *string  `json:"triaged_at"`
+	TriageModel    *string  `json:"triage_model"`
+	AppliedAt      *string  `json:"applied_at"`
+	UpdatedAt      string   `json:"updated_at"`
+}
+
+type JobEvent struct {
+	ID     int64  `json:"id"`
+	JobID  int64  `json:"job_id"`
+	At     string `json:"at"`
+	Kind   string `json:"kind"`
+	Actor  string `json:"actor"`
+	Detail string `json:"detail"`
+}
+
+type Sighting struct {
+	ID         int64   `json:"id"`
+	JobID      int64   `json:"job_id"`
+	Source     string  `json:"source"`
+	URL        string  `json:"url"`
+	ExternalID *string `json:"external_id"`
+	SeenAt     string  `json:"seen_at"`
+}
+
+type JobDetail struct {
+	JobRow
+	Triage    *TriageResult `json:"triage"`
+	Events    []JobEvent    `json:"events"`
+	Sightings []Sighting    `json:"sightings"`
+}
+
+type RelatedJob struct {
+	ID        int64   `json:"id"`
+	Title     string  `json:"title"`
+	Status    Status  `json:"status"`
+	Score     *int    `json:"score"`
+	AppliedAt *string `json:"applied_at"`
+	UpdatedAt string  `json:"updated_at"`
+	FirstSeen string  `json:"first_seen"`
+}
+
+type CompanyFlags struct {
+	Prior int `json:"prior"`
+	Open  int `json:"open"`
+}
+
+type PipelineStats struct {
+	Counts            map[Status]int `json:"counts"`
+	Total             int            `json:"total"`
+	AppliedLast7Days  int            `json:"appliedLast7Days"`
+	AddedLast7Days    int            `json:"addedLast7Days"`
+	TriagedCount      int            `json:"triagedCount"`
+	AvgShortlistScore *int           `json:"avgShortlistScore"`
+}
+
+func FormatSalary(min, max *float64, currency, period *string) string {
+	if min == nil && max == nil {
+		return ""
+	}
+	cur := ""
+	if currency != nil {
+		switch *currency {
+		case "EUR":
+			cur = "€"
+		case "USD":
+			cur = "$"
+		case "GBP":
+			cur = "£"
+		case "":
+			cur = ""
+		default:
+			cur = *currency + " "
+		}
+	}
+	fmtVal := func(n *float64) string {
+		if n == nil {
+			return "?"
+		}
+		if *n >= 1000 {
+			return fmt.Sprintf("%dk", int(math.Round(*n/1000)))
+		}
+		return fmt.Sprintf("%d", int(math.Round(*n)))
+	}
+	suffix := ""
+	if period != nil {
+		switch *period {
+		case "year":
+			suffix = "/yr"
+		case "month":
+			suffix = "/mo"
+		case "hour":
+			suffix = "/hr"
+		}
+	}
+	if min != nil && max != nil && *min == *max {
+		return cur + fmtVal(min) + suffix
+	}
+	return cur + fmtVal(min) + "–" + fmtVal(max) + suffix
+}
