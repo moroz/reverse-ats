@@ -42,6 +42,7 @@ $EDITOR ~/.config/jobhunt/secrets.env   # chmod 600, outside your workspace
 # 3. Feed offers in (JSONL files in data/raw/, explicit paths, or stdin)
 jobhunt ingest                          # reads data/raw/*.jsonl
 cat offers.jsonl | jobhunt ingest -     # or stream from stdin
+jobhunt ingest examples/sample-jobs.jsonl  # try with bundled sample postings
 
 # 4. Run the pipeline & open the embedded web UI
 jobhunt run                             # ingest → prefilter → triage → shortlist
