@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/url"
 	"os"
@@ -454,7 +455,7 @@ func IngestFiles(st *store.Store, rawDir string, files []string) (Stats, error) 
 				}
 			}
 		}
-		fmt.Fprintf(os.Stderr, "ingested %s: +%d new, %d merged, %d invalid\n", label, s.Inserted, s.Merged, s.Invalid)
+		slog.Info("ingested source", "source", label, "inserted", s.Inserted, "merged", s.Merged, "invalid", s.Invalid)
 	}
 	return total, nil
 }

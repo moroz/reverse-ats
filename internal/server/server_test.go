@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,9 +30,12 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 	_ = st.SetStatus(2, model.StatusGhosted, "cli", "no reply")
 
 	staticFS := fstest.MapFS{
-		"index.html": {Data: []byte("<!doctype html><html><body>SPA</body></html>")},
+		"index.html":    {Data: []byte("<!doctype html><html><body>SPA</body></html>")},
+		"assets/app.js": {Data: []byte("console.log('ok');")},
 	}
-	srv := New(st, Options{Host: "127.0.0.1", Port: 4321, CVNamePrefix: "CV_Test", StaticFS: staticFS})
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	srv := New(st, Options{Host: "127.0.0.1", Port: 4321, CVNamePrefix: "CV_Test", StaticFS: staticFS, Logger: logger})
 	h := srv.Handler()
 
 	// 1. DNS rebinding host guard refuses foreign Host header.
@@ -153,5 +157,27 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 	j1, _ := st.GetJob(1)
 	if j1.Status != model.StatusInterviewing {
 		t.Fatalf("expected job #1 moved to interviewing, got %s", j1.Status)
+	}
+
+	// 9. Unknown /api/* route returns 404 JSON error contract.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/does-not-exist", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatalf("expected 404 JSON error for unknown API route, got code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 10. Static assets receive immutable cache header and slog recorded structured request logs.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/assets/app.js", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("static asset failed: code=%d cache=%q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, `"msg":"http request"`) || !strings.Contains(logs, `"path":"/api/jobs/1"`) {
+		t.Fatalf("expected structured slog HTTP request log, got: %s", logs)
 	}
 }

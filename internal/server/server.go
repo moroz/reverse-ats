@@ -1,11 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -15,6 +17,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
@@ -31,6 +35,7 @@ type Options struct {
 	Paths        config.Paths
 	StaticFS     fs.FS
 	TimeZone     *time.Location
+	Logger       *slog.Logger
 }
 
 type Server struct {
@@ -39,7 +44,8 @@ type Server struct {
 	allowedHosts map[string]bool
 	enforceHost  bool
 	loc          *time.Location
-	mux          *http.ServeMux
+	logger       *slog.Logger
+	echo         *echo.Echo
 }
 
 func New(st *store.Store, opts Options) *Server {
@@ -56,13 +62,21 @@ func New(st *store.Store, opts Options) *Server {
 	if loc == nil {
 		loc = time.Local
 	}
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	e := echo.New()
+	e.Logger = logger
 
 	s := &Server{
 		store:        st,
 		opts:         opts,
 		allowedHosts: make(map[string]bool),
 		loc:          loc,
-		mux:          http.NewServeMux(),
+		logger:       logger,
+		echo:         e,
 	}
 
 	isLoopback := opts.Host == "127.0.0.1" || opts.Host == "localhost" || opts.Host == "::1"
@@ -80,48 +94,172 @@ func New(st *store.Store, opts Options) *Server {
 		s.allowedHosts["localhost:"+p] = true
 	}
 
+	e.HTTPErrorHandler = s.errorHandler
+	e.Pre(s.securityGuardMiddleware)
+	e.Use(middleware.Recover())
+	e.Use(s.requestLoggerMiddleware())
+
 	s.registerRoutes()
 	return s
 }
 
-func (s *Server) Handler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("X-Frame-Options", "DENY")
+func (s *Server) Echo() *echo.Echo {
+	return s.echo
+}
 
+func (s *Server) Handler() http.Handler {
+	return s.echo
+}
+
+func (s *Server) securityGuardMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		h := c.Response().Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("X-Frame-Options", "DENY")
+
+		r := c.Request()
 		if s.enforceHost && !s.allowedHosts[r.Host] {
-			http.Error(w, "Misdirected request", http.StatusMisdirectedRequest)
-			return
+			s.logger.Warn("rejected foreign host header",
+				slog.String("host", r.Host),
+				slog.String("method", r.Method),
+				slog.String("path", r.URL.Path),
+			)
+			return c.String(http.StatusMisdirectedRequest, "Misdirected request\n")
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if origin := r.Header.Get("Origin"); origin != "" {
 				if u, err := url.Parse(origin); err != nil || (s.enforceHost && !s.allowedHosts[u.Host]) || (!s.enforceHost && u.Host != r.Host) {
-					writeJSONError(w, http.StatusForbidden, "Forbidden cross-origin request")
-					return
+					s.logger.Warn("rejected cross-origin mutation",
+						slog.String("origin", origin),
+						slog.String("host", r.Host),
+						slog.String("method", r.Method),
+						slog.String("path", r.URL.Path),
+					)
+					return echo.NewHTTPError(http.StatusForbidden, "Forbidden cross-origin request")
 				}
 			}
 		}
-		s.mux.ServeHTTP(w, r)
-	})
+		return next(c)
+	}
+}
+
+func (s *Server) requestLoggerMiddleware() echo.MiddlewareFunc {
+	mw, err := middleware.RequestLoggerConfig{
+		LogMethod:   true,
+		LogURIPath:  true,
+		LogStatus:   true,
+		LogLatency:  true,
+		LogRemoteIP: true,
+		HandleError: true,
+		LogValuesFunc: func(c *echo.Context, v middleware.RequestLoggerValues) error {
+			level := slog.LevelInfo
+			if v.Status >= http.StatusInternalServerError {
+				level = slog.LevelError
+			} else if v.Status >= http.StatusBadRequest {
+				level = slog.LevelWarn
+			} else if strings.HasPrefix(v.URIPath, "/assets/") {
+				level = slog.LevelDebug
+			}
+
+			attrs := []slog.Attr{
+				slog.String("method", v.Method),
+				slog.String("path", v.URIPath),
+				slog.Int("status", v.Status),
+				slog.Duration("latency", v.Latency),
+				slog.String("remote_ip", v.RemoteIP),
+			}
+			if v.Error != nil {
+				attrs = append(attrs, slog.Any("err", v.Error))
+			}
+
+			msg := "http request"
+			if v.Error != nil && v.Status >= http.StatusInternalServerError {
+				msg = "http request error"
+			}
+			c.Logger().LogAttrs(context.Background(), level, msg, attrs...)
+			return nil
+		},
+	}.ToMiddleware()
+	if err != nil {
+		panic(fmt.Sprintf("invalid request logger config: %v", err))
+	}
+	return mw
+}
+
+func (s *Server) errorHandler(c *echo.Context, err error) {
+	if resp, uErr := echo.UnwrapResponse(c.Response()); uErr == nil && resp.Committed {
+		return
+	}
+
+	code := http.StatusInternalServerError
+	msg := http.StatusText(code)
+
+	var he *echo.HTTPError
+	if errors.As(err, &he) {
+		code = he.Code
+		if he.Message != "" {
+			msg = he.Message
+		} else {
+			msg = http.StatusText(code)
+		}
+	} else {
+		var sc echo.HTTPStatusCoder
+		if errors.As(err, &sc) {
+			code = sc.StatusCode()
+			msg = http.StatusText(code)
+		}
+	}
+
+	if code >= http.StatusInternalServerError {
+		c.Logger().Error("internal server error",
+			slog.String("method", c.Request().Method),
+			slog.String("path", c.Request().URL.Path),
+			slog.Int("status", code),
+			slog.Any("err", err),
+		)
+	}
+
+	c.Response().Header().Set("Cache-Control", "no-store")
+	if c.Request().Method == http.MethodHead {
+		_ = c.NoContent(code)
+		return
+	}
+	_ = c.JSON(code, map[string]string{"error": msg})
+}
+
+func noStoreMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c *echo.Context) error {
+		c.Response().Header().Set("Cache-Control", "no-store")
+		return next(c)
+	}
 }
 
 func (s *Server) registerRoutes() {
-	s.mux.HandleFunc("GET /api/meta", s.handleMeta)
-	s.mux.HandleFunc("GET /api/stats", s.handleStats)
-	s.mux.HandleFunc("GET /api/jobs", s.handleListJobs)
-	s.mux.HandleFunc("POST /api/jobs", s.handleCreateJob)
-	s.mux.HandleFunc("POST /api/jobs/bulk-status", s.handleBulkStatus)
-	s.mux.HandleFunc("GET /api/jobs/{id}", s.handleGetJob)
-	s.mux.HandleFunc("PATCH /api/jobs/{id}/status", s.handleUpdateStatus)
-	s.mux.HandleFunc("POST /api/jobs/{id}/notes", s.handleAddNote)
-	s.mux.HandleFunc("GET /api/pipeline", s.handlePipeline)
-	s.mux.HandleFunc("GET /api/shortlist.md", s.handleShortlistMD)
-	s.mux.HandleFunc("POST /api/ingest", s.handleIngest)
-	s.mux.HandleFunc("GET /api/inbox", s.handleInboxDashboard)
-	s.mux.HandleFunc("PATCH /api/inbox/{id}", s.handleResolveInboxItem)
-	s.mux.HandleFunc("POST /api/inbox/scan", s.handleInboxScan)
-	s.mux.HandleFunc("/", s.handleSPA)
+	api := s.echo.Group("/api", noStoreMiddleware)
+	api.GET("/meta", s.handleMeta)
+	api.GET("/stats", s.handleStats)
+	api.GET("/jobs", s.handleListJobs)
+	api.POST("/jobs", s.handleCreateJob)
+	api.POST("/jobs/bulk-status", s.handleBulkStatus)
+	api.GET("/jobs/:id", s.handleGetJob)
+	api.PATCH("/jobs/:id/status", s.handleUpdateStatus)
+	api.POST("/jobs/:id/notes", s.handleAddNote)
+	api.GET("/pipeline", s.handlePipeline)
+	api.GET("/shortlist.md", s.handleShortlistMD)
+	api.POST("/ingest", s.handleIngest)
+	api.GET("/inbox", s.handleInboxDashboard)
+	api.PATCH("/inbox/:id", s.handleResolveInboxItem)
+	api.POST("/inbox/scan", s.handleInboxScan)
+
+	s.echo.RouteNotFound("/api/*", func(c *echo.Context) error {
+		return echo.NewHTTPError(http.StatusNotFound, "Not found")
+	})
+
+	s.echo.GET("/", s.handleSPA)
+	s.echo.HEAD("/", s.handleSPA)
+	s.echo.GET("/*", s.handleSPA)
+	s.echo.HEAD("/*", s.handleSPA)
 }
 
 // --- View models (matching React SPA contract) ---
@@ -387,26 +525,24 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 
 // --- Handlers ---
 
-func (s *Server) handleMeta(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+func (s *Server) handleMeta(c *echo.Context) error {
+	return c.JSON(http.StatusOK, map[string]any{
 		"cvNamePrefix": s.opts.CVNamePrefix,
 		"backend":      string(s.store.Backend),
 		"version":      s.opts.Version,
 	})
 }
 
-func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleStats(c *echo.Context) error {
 	stats, err := s.store.GetStats()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	tabs, err := s.store.GetTabCounts()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return c.JSON(http.StatusOK, map[string]any{
 		"counts":            stats.Counts,
 		"total":             stats.Total,
 		"appliedLast7Days":  stats.AppliedLast7Days,
@@ -480,19 +616,17 @@ func parseListFilters(q url.Values) store.ListJobsFilter {
 	}
 }
 
-func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
-	f := parseListFilters(r.URL.Query())
+func (s *Server) handleListJobs(c *echo.Context) error {
+	f := parseListFilters(c.QueryParams())
 	rows, total, err := s.store.ListJobsPage(f)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	views, err := s.toListViews(rows)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	return c.JSON(http.StatusOK, map[string]any{
 		"items":  views,
 		"total":  total,
 		"offset": f.Offset,
@@ -535,11 +669,10 @@ func parseOptionalFloat(v any) (*float64, bool) {
 	return &f, true
 }
 
-func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
-	body, err := readJSONMap(r)
+func (s *Server) handleCreateJob(c *echo.Context) error {
+	body, err := readJSONMap(c.Request())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
 	}
 	strField := func(k string, maxLen int) string {
 		v, _ := body[k].(string)
@@ -553,42 +686,34 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	company := strField("company", 200)
 	title := strField("title", 300)
 	if rawURL == "" || company == "" || title == "" {
-		writeJSONError(w, http.StatusBadRequest, "url, company and title are required")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "url, company and title are required")
 	}
 	if normalize.SafeHTTPURL(rawURL) == "" {
-		writeJSONError(w, http.StatusBadRequest, "url must be an http(s) URL")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "url must be an http(s) URL")
 	}
 	remote := strField("remote", 20)
 	if remote != "" && !model.IsValidRemote(remote) {
-		writeJSONError(w, http.StatusBadRequest, "Invalid remote mode")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Invalid remote mode")
 	}
 	status := strField("status", 20)
 	if status != "" && !model.IsValidStatus(status) {
-		writeJSONError(w, http.StatusBadRequest, "Invalid status")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Invalid status")
 	}
 	salMin, ok1 := parseOptionalFloat(body["salaryMin"])
 	salMax, ok2 := parseOptionalFloat(body["salaryMax"])
 	if !ok1 || !ok2 {
-		writeJSONError(w, http.StatusBadRequest, "Salary must be a non-negative number")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Salary must be a non-negative number")
 	}
 	if salMin != nil && salMax != nil && *salMin > *salMax {
-		writeJSONError(w, http.StatusBadRequest, "Salary min exceeds max")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Salary min exceeds max")
 	}
 	salCur := strings.ToUpper(strField("salaryCurrency", 3))
 	if salCur != "" && !curCodeRE.MatchString(salCur) {
-		writeJSONError(w, http.StatusBadRequest, "Currency must be a 3-letter code")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Currency must be a 3-letter code")
 	}
 	salPeriod := strField("salaryPeriod", 10)
 	if salPeriod != "" && salPeriod != "year" && salPeriod != "month" && salPeriod != "hour" {
-		writeJSONError(w, http.StatusBadRequest, "Invalid salary period")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Invalid salary period")
 	}
 
 	id, merged, err := s.store.CreateManualJob(store.CreateManualJobInput{
@@ -605,140 +730,131 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		Description:    strField("description", 40000),
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
+	c.Logger().Info("created manual job",
+		slog.Int64("job_id", id),
+		slog.String("company", company),
+		slog.Bool("merged", merged),
+	)
 	code := http.StatusCreated
 	if merged {
 		code = http.StatusOK
 	}
-	writeJSON(w, code, map[string]any{"id": id, "merged": merged})
+	return c.JSON(code, map[string]any{"id": id, "merged": merged})
 }
 
-func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r.PathValue("id"))
+func (s *Server) handleGetJob(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "id must be a positive integer")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
 	}
 	detail, err := s.buildDetailView(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	if detail == nil {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
-		return
+		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
 	}
-	writeJSON(w, http.StatusOK, detail)
+	return c.JSON(http.StatusOK, detail)
 }
 
-func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r.PathValue("id"))
+func (s *Server) handleUpdateStatus(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "id must be a positive integer")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
 	}
-	body, err := readJSONMap(r)
+	body, err := readJSONMap(c.Request())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
 	}
 	st, _ := body["status"].(string)
 	if !model.IsValidStatus(st) {
-		writeJSONError(w, http.StatusBadRequest, "status must be a valid status")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "status must be a valid status")
 	}
 	var note string
 	if rawNote, exists := body["note"]; exists && rawNote != nil {
 		strNote, ok := rawNote.(string)
 		if !ok {
-			writeJSONError(w, http.StatusBadRequest, "note must be a string")
-			return
+			return echo.NewHTTPError(http.StatusBadRequest, "note must be a string")
 		}
 		note = normalize.TruncateRunes(strNote, 2000)
 	}
 	if err := s.store.SetStatus(id, model.Status(st), "you", note); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
-			return
+			return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
 		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
+	c.Logger().Info("updated job status",
+		slog.Int64("job_id", id),
+		slog.String("status", st),
+	)
 	detail, err := s.buildDetailView(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	writeJSON(w, http.StatusOK, detail)
+	return c.JSON(http.StatusOK, detail)
 }
 
-func (s *Server) handleAddNote(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r.PathValue("id"))
+func (s *Server) handleAddNote(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "id must be a positive integer")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
 	}
-	body, err := readJSONMap(r)
+	body, err := readJSONMap(c.Request())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
 	}
 	text, _ := body["text"].(string)
 	if strings.TrimSpace(text) == "" {
-		writeJSONError(w, http.StatusBadRequest, "text must be a non-empty string")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "text must be a non-empty string")
 	}
 	if err := s.store.AddJobNote(id, text, "you"); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
-			return
+			return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
 		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	detail, err := s.buildDetailView(id)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	writeJSON(w, http.StatusCreated, detail)
+	return c.JSON(http.StatusCreated, detail)
 }
 
-func (s *Server) handleBulkStatus(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleBulkStatus(c *echo.Context) error {
 	var body struct {
 		IDs    []int64 `json:"ids"`
 		Status string  `json:"status"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
-		return
+	if err := json.NewDecoder(io.LimitReader(c.Request().Body, 1<<20)).Decode(&body); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
 	}
 	if !model.IsValidStatus(body.Status) {
-		writeJSONError(w, http.StatusBadRequest, "status must be a valid status")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "status must be a valid status")
 	}
 	if len(body.IDs) == 0 || len(body.IDs) > 1000 {
-		writeJSONError(w, http.StatusBadRequest, "ids must be 1–1000 job ids")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "ids must be 1–1000 job ids")
 	}
 	for _, id := range body.IDs {
 		if id <= 0 {
-			writeJSONError(w, http.StatusBadRequest, "ids must be positive integers")
-			return
+			return echo.NewHTTPError(http.StatusBadRequest, "ids must be positive integers")
 		}
 	}
 	updated, err := s.store.BulkUpdateStatus(body.IDs, model.Status(body.Status), "you")
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"updated": updated})
+	c.Logger().Info("bulk updated job status",
+		slog.Int("count", updated),
+		slog.String("status", body.Status),
+	)
+	return c.JSON(http.StatusOK, map[string]any{"updated": updated})
 }
 
-func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request) {
-	showClosed := r.URL.Query().Get("closed") == "1" || r.URL.Query().Get("closed") == "true"
+func (s *Server) handlePipeline(c *echo.Context) error {
+	showClosed := c.QueryParam("closed") == "1" || c.QueryParam("closed") == "true"
 	stages := []model.Status{model.StatusShortlisted, model.StatusApplied, model.StatusInterviewing, model.StatusOffer}
 	if showClosed {
 		stages = append(stages, model.StatusRejected, model.StatusGhosted)
@@ -761,52 +877,50 @@ func (s *Server) handlePipeline(w http.ResponseWriter, r *http.Request) {
 			Limit:  200,
 		})
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 		}
 		views, err := s.toListViews(rows)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 		}
 		cols = append(cols, column{Status: string(st), Total: total, Items: views})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"columns": cols, "showClosed": showClosed})
+	return c.JSON(http.StatusOK, map[string]any{"columns": cols, "showClosed": showClosed})
 }
 
-func (s *Server) handleShortlistMD(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleShortlistMD(c *echo.Context) error {
 	md, err := s.store.RenderShortlistMarkdown()
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	if r.URL.Query().Has("download") {
+	if c.QueryParams().Has("download") {
 		fname := fmt.Sprintf("shortlist-%s.md", time.Now().In(s.loc).Format("2006-01-02"))
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
+		c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
 	}
-	_, _ = io.WriteString(w, md)
+	return c.Blob(http.StatusOK, "text/markdown; charset=utf-8", []byte(md))
 }
 
 // handleIngest accepts either a JSON array of RawJob objects or NDJSON/JSONL lines,
 // enabling external proprietary collectors to push offers directly into the running ATS.
-func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleIngest(c *echo.Context) error {
+	r := c.Request()
 	limited := io.LimitReader(r.Body, 32<<20)
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "ndjson") || strings.Contains(ct, "jsonl") || strings.Contains(ct, "text/plain") {
 		stats, err := ingest.IngestReader(s.store, limited, "http")
 		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		writeJSON(w, http.StatusOK, stats)
-		return
+		c.Logger().Info("ingested jobs over HTTP",
+			slog.Int("inserted", stats.Inserted),
+			slog.Int("merged", stats.Merged),
+			slog.Int("invalid", stats.Invalid),
+		)
+		return c.JSON(http.StatusOK, stats)
 	}
 	rawBytes, err := io.ReadAll(limited)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "failed to read body")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "failed to read body")
 	}
 	trimmed := strings.TrimSpace(string(rawBytes))
 	if strings.HasPrefix(trimmed, "[") {
@@ -814,23 +928,29 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		dec := json.NewDecoder(strings.NewReader(trimmed))
 		dec.UseNumber()
 		if err := dec.Decode(&items); err != nil {
-			writeJSONError(w, http.StatusBadRequest, "invalid JSON array")
-			return
+			return echo.NewHTTPError(http.StatusBadRequest, "invalid JSON array")
 		}
 		stats, err := ingest.IngestMaps(s.store, items)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 		}
-		writeJSON(w, http.StatusOK, stats)
-		return
+		c.Logger().Info("ingested jobs over HTTP",
+			slog.Int("inserted", stats.Inserted),
+			slog.Int("merged", stats.Merged),
+			slog.Int("invalid", stats.Invalid),
+		)
+		return c.JSON(http.StatusOK, stats)
 	}
 	stats, err := ingest.IngestReader(s.store, strings.NewReader(trimmed), "http")
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
-	writeJSON(w, http.StatusOK, stats)
+	c.Logger().Info("ingested jobs over HTTP",
+		slog.Int("inserted", stats.Inserted),
+		slog.Int("merged", stats.Merged),
+		slog.Int("invalid", stats.Invalid),
+	)
+	return c.JSON(http.StatusOK, stats)
 }
 
 type InboxItemView struct {
@@ -869,30 +989,26 @@ func (s *Server) toInboxViews(items []model.InboxItem) []InboxItemView {
 	return out
 }
 
-func (s *Server) handleInboxDashboard(w http.ResponseWriter, r *http.Request) {
-	staleDays, _ := strconv.Atoi(r.URL.Query().Get("staleDays"))
+func (s *Server) handleInboxDashboard(c *echo.Context) error {
+	staleDays, _ := strconv.Atoi(c.QueryParam("staleDays"))
 	if staleDays <= 0 {
 		staleDays = 14
 	}
 	openItems, err := s.store.ListInboxItems("open", 200)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	handledItems, err := s.store.ListInboxItems("handled", 200)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	staleRows, err := s.store.ListStaleAppliedJobs(staleDays, 50)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	staleViews, err := s.toListViews(staleRows)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	topRows, err := s.store.ListJobs(store.ListJobsFilter{
 		Status: model.StatusShortlisted,
@@ -901,13 +1017,11 @@ func (s *Server) handleInboxDashboard(w http.ResponseWriter, r *http.Request) {
 		Limit:  8,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	topViews, err := s.toListViews(topRows)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 
 	nextStepCount := 0
@@ -926,7 +1040,7 @@ func (s *Server) handleInboxDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	return c.JSON(http.StatusOK, map[string]any{
 		"actionable":     s.toInboxViews(openItems),
 		"handled":        s.toInboxViews(handledItems),
 		"staleApplied":   staleViews,
@@ -942,16 +1056,14 @@ func (s *Server) handleInboxDashboard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleResolveInboxItem(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r.PathValue("id"))
+func (s *Server) handleResolveInboxItem(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
 	if !ok {
-		writeJSONError(w, http.StatusBadRequest, "id must be a positive integer")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
 	}
-	body, err := readJSONMap(r)
+	body, err := readJSONMap(c.Request())
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
 	}
 	state, _ := body["actionState"].(string)
 	if state == "" {
@@ -960,38 +1072,39 @@ func (s *Server) handleResolveInboxItem(w http.ResponseWriter, r *http.Request) 
 	var jobStatus model.Status
 	if rawSt, ok := body["jobStatus"].(string); ok && rawSt != "" {
 		if !model.IsValidStatus(rawSt) {
-			writeJSONError(w, http.StatusBadRequest, "jobStatus must be a valid status")
-			return
+			return echo.NewHTTPError(http.StatusBadRequest, "jobStatus must be a valid status")
 		}
 		jobStatus = model.Status(rawSt)
 	}
 	item, err := s.store.ResolveInboxItem(id, state, jobStatus)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Inbox item #%d not found", id))
-			return
+			return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Inbox item #%d not found", id))
 		}
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
+	c.Logger().Info("resolved inbox item",
+		slog.Int64("inbox_item_id", id),
+		slog.String("action_state", state),
+		slog.String("job_status", string(jobStatus)),
+	)
 	views := s.toInboxViews([]model.InboxItem{*item})
-	writeJSON(w, http.StatusOK, views[0])
+	return c.JSON(http.StatusOK, views[0])
 }
 
-func (s *Server) handleInboxScan(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleInboxScan(c *echo.Context) error {
 	paths := s.opts.Paths
 	if paths.Home == "" {
 		paths = config.ResolvePaths()
 	}
 	cfg, err := config.LoadInbox(paths)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
 	sinceDays := 60
 	dryRun := false
-	if r.Body != nil {
-		if body, err := readJSONMap(r); err == nil {
+	if c.Request().Body != nil {
+		if body, err := readJSONMap(c.Request()); err == nil {
 			if sd, ok := parseOptionalFloat(body["sinceDays"]); ok && sd != nil && *sd >= 1 && *sd <= 365 {
 				sinceDays = int(*sd)
 			}
@@ -1003,46 +1116,50 @@ func (s *Server) handleInboxScan(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	res, err := inbox.Scan(r.Context(), s.store, inbox.ScanOptions{
+	res, err := inbox.Scan(c.Request().Context(), s.store, inbox.ScanOptions{
 		InboxConfig: cfg,
 		SinceDays:   sinceDays,
 		DryRun:      dryRun,
 	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
-	writeJSON(w, http.StatusOK, res)
+	c.Logger().Info("inbox scan completed",
+		slog.String("provider", res.Provider),
+		slog.Int("scanned", res.Scanned),
+		slog.Int("related", res.Related),
+		slog.Int("actionable", res.Actionable),
+		slog.Int("archived", res.Archived),
+		slog.Bool("dry_run", dryRun),
+	)
+	return c.JSON(http.StatusOK, res)
 }
 
-func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSPA(c *echo.Context) error {
+	r := c.Request()
 	if strings.HasPrefix(r.URL.Path, "/api/") {
-		writeJSONError(w, http.StatusNotFound, "Not found")
-		return
+		return echo.NewHTTPError(http.StatusNotFound, "Not found")
 	}
 	if s.opts.StaticFS == nil {
-		http.NotFound(w, r)
-		return
+		return echo.NewHTTPError(http.StatusNotFound, "Not found")
 	}
 	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if cleanPath != "" {
 		if info, err := fs.Stat(s.opts.StaticFS, cleanPath); err == nil && !info.IsDir() {
 			if strings.HasPrefix(cleanPath, "assets/") {
-				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				c.Response().Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
-			http.FileServer(http.FS(s.opts.StaticFS)).ServeHTTP(w, r)
-			return
+			http.FileServer(http.FS(s.opts.StaticFS)).ServeHTTP(c.Response(), r)
+			return nil
 		}
 	}
 	// SPA client-route fallback -> index.html
 	idx, err := fs.ReadFile(s.opts.StaticFS, "index.html")
 	if err != nil {
-		http.Error(w, "Web UI not built", http.StatusInternalServerError)
-		return
+		return echo.NewHTTPError(http.StatusInternalServerError, "Web UI not built")
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(idx)
+	c.Response().Header().Set("Cache-Control", "no-store")
+	return c.HTMLBlob(http.StatusOK, idx)
 }
 
 // --- Helpers ---
@@ -1063,15 +1180,4 @@ func readJSONMap(r *http.Request) (map[string]any, error) {
 		return nil, errors.New("null body")
 	}
 	return m, nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

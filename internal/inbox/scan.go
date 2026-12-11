@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"strings"
@@ -386,7 +386,7 @@ func scanMailboxView(
 			if verified, vErr := llmVerify(ctx, *opts.LLM, job.Company, m.Subject, body); vErr == nil && verified != nil {
 				c = *verified
 			} else if vErr != nil {
-				fmt.Fprintf(os.Stderr, "  llm verify failed: %v\n", vErr)
+				slog.Warn("llm inbox verify failed", "company", job.Company, "err", vErr)
 			}
 		}
 		receivedAt := parseEmailDate(m.Date)
@@ -451,7 +451,7 @@ func scanMailboxView(
 	if len(toArchiveIDs) > 0 {
 		doneIDs, archErr := view.Archive(ctx, toArchiveIDs)
 		if archErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not archive %d handled email(s): %v\n", len(toArchiveIDs)-len(doneIDs), archErr)
+			slog.Warn("failed to archive handled emails", "failed", len(toArchiveIDs)-len(doneIDs), "err", archErr)
 		}
 		if len(doneIDs) > 0 {
 			_ = st.WithTx(func(tx *sql.Tx) error {
@@ -682,7 +682,7 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 		AliasMatching: aliasMatching,
 	}
 	if len(jobs) == 0 {
-		fmt.Fprintln(os.Stderr, "No jobs with status applied/interviewing — nothing to match against. Mark applications with: jobhunt applied <id>")
+		slog.Info("no jobs with status applied or interviewing; nothing to match against", "hint", "jobhunt applied <id>")
 		return res, nil
 	}
 	since := time.Now().UTC().AddDate(0, 0, -sinceDays)
@@ -706,7 +706,7 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 		}
 		inc, exc := client.ResolveMailboxFilterFrom(boxes, mailboxes)
 		if inc != nil && len(inc) == 0 {
-			fmt.Fprintf(os.Stderr, "No JMAP mailboxes matched [%s] — nothing to scan.\n", strings.Join(mailboxes, ", "))
+			slog.Warn("no JMAP mailboxes matched; nothing to scan", "mailboxes", mailboxes)
 			return res, nil
 		}
 		var inboxID, archiveID string

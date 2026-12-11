@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -292,7 +293,7 @@ func LoadSecrets() map[string]string {
 		return out
 	}
 	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		fmt.Fprintf(os.Stderr, "warning: %s is readable by other users; run: chmod 600 %q\n", p, p)
+		slog.Warn("secrets file is readable by other users", "path", p, "hint", fmt.Sprintf("chmod 600 %q", p))
 	}
 	raw, err := os.ReadFile(p)
 	if err != nil {

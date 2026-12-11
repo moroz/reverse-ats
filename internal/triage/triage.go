@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -337,10 +338,10 @@ func RunTriage(ctx context.Context, st *store.Store, paths config.Paths, p confi
 						err = SaveTriage(st, j.ID, tr, fullModel, p)
 						if err == nil {
 							res.Done++
-							fmt.Fprintf(os.Stderr, "  #%d %3d %-5s %s — %s\n", j.ID, tr.Score, tr.Verdict, j.Company, j.Title)
+							slog.Info("triaged job", "job_id", j.ID, "score", tr.Score, "verdict", tr.Verdict, "company", j.Company, "title", j.Title)
 						} else {
 							res.Failed++
-							fmt.Fprintf(os.Stderr, "  #%d save failed: %v\n", j.ID, err)
+							slog.Error("save triage failed", "job_id", j.ID, "company", j.Company, "err", err)
 						}
 						mu.Unlock()
 						continue
@@ -348,7 +349,7 @@ func RunTriage(ctx context.Context, st *store.Store, paths config.Paths, p confi
 				}
 				mu.Lock()
 				res.Failed++
-				fmt.Fprintf(os.Stderr, "  #%d triage failed: %v\n", j.ID, err)
+				slog.Error("triage failed", "job_id", j.ID, "company", j.Company, "err", err)
 				mu.Unlock()
 			}
 		}()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/labstack/echo/v5"
 	jobhunt "github.com/moroz/reverse-ats"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
@@ -43,8 +45,9 @@ Pipeline
   shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
 
 CRM & Web UI
-  crm [--host 127.0.0.1] [--port 4321]   serve the embedded reverse-ATS web UI + JSON API
-  serve [--host ...] [--port ...]        alias for crm
+  crm [--host 127.0.0.1] [--port 4321] [--log-level info] [--log-format text|json]
+                                    serve the embedded reverse-ATS web UI + JSON API
+  serve [--host ...] [--port ...]   alias for crm
   list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
@@ -63,10 +66,28 @@ Other
 `
 
 func main() {
+	slog.SetDefault(newLogger(os.Getenv("LOG_LEVEL"), os.Getenv("LOG_FORMAT")))
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func newLogger(levelStr, formatStr string) *slog.Logger {
+	level := slog.LevelInfo
+	switch strings.ToLower(strings.TrimSpace(levelStr)) {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn", "warning":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if strings.EqualFold(strings.TrimSpace(formatStr), "json") {
+		return slog.New(slog.NewJSONHandler(os.Stderr, opts))
+	}
+	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
 func run(args []string) error {
@@ -717,9 +738,14 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	fs := flag.NewFlagSet("crm", flag.ContinueOnError)
 	host := fs.String("host", "127.0.0.1", "bind host")
 	port := fs.Int("port", 4321, "bind port")
+	logLevel := fs.String("log-level", os.Getenv("LOG_LEVEL"), "log level (debug|info|warn|error)")
+	logFormat := fs.String("log-format", os.Getenv("LOG_FORMAT"), "log format (text|json)")
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
 	}
+	logger := newLogger(*logLevel, *logFormat)
+	slog.SetDefault(logger)
+
 	distFS, err := web.Dist()
 	if err != nil {
 		return fmt.Errorf("embedded web UI: %w", err)
@@ -738,26 +764,33 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		Version:      version,
 		Paths:        paths,
 		StaticFS:     distFS,
+		Logger:       logger,
 	})
-	httpSrv := &http.Server{
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+
+	logger.Info("starting jobhunt CRM",
+		slog.String("url", fmt.Sprintf("http://%s:%d", *host, actualPort)),
+		slog.String("backend", string(st.Backend)),
+		slog.String("version", version),
+	)
+
+	sc := echo.StartConfig{
+		Listener:        ln,
+		HideBanner:      true,
+		HidePort:        true,
+		GracefulTimeout: 5 * time.Second,
+		BeforeServeFunc: func(s *http.Server) error {
+			s.ReadHeaderTimeout = 10 * time.Second
+			return nil
+		},
+		OnShutdownError: func(err error) {
+			logger.Error("graceful shutdown error", slog.Any("err", err))
+		},
 	}
-
-	fmt.Fprintf(os.Stderr, "jobhunt CRM on http://%s:%d  (backend: %s, Ctrl+C to stop)\n", *host, actualPort, st.Backend)
-
-	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-	}()
-
-	err = httpSrv.Serve(ln)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	if err := sc.Start(ctx, srv.Echo()); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
 	}
-	return err
+	logger.Info("jobhunt CRM stopped")
+	return nil
 }
 
 func printJobs(rows []model.JobRow) {
