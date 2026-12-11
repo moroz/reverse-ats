@@ -85,7 +85,47 @@ export interface StatsResponse {
   addedLast7Days: number;
   triagedCount: number;
   avgShortlistScore: number | null;
+  actionableInbox: number;
   tabs: Record<TabKey, number>;
+}
+
+export interface InboxItemView {
+  id: number;
+  jobId: number;
+  company: string;
+  title: string;
+  jobStatus: Status;
+  label: "next_step" | "rejected" | "received" | "unknown";
+  confidence: "high" | "low";
+  evidence: string;
+  receivedAt: string;
+  receivedRel: string;
+  archived: boolean;
+  actionState: "open" | "done" | "dismissed";
+}
+
+export interface InboxDashboardResponse {
+  actionable: InboxItemView[];
+  handled: InboxItemView[];
+  staleApplied: JobListView[];
+  topShortlisted: JobListView[];
+  counts: {
+    open: number;
+    nextStep: number;
+    needsReview: number;
+    handled: number;
+    archived: number;
+    staleApplied: number;
+  };
+}
+
+export interface InboxScanResponse {
+  scanned: number;
+  related: number;
+  archived: number;
+  actionable: number;
+  provider: string;
+  aliasMatching: boolean;
 }
 
 export interface JobsPageResponse {

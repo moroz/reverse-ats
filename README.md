@@ -61,7 +61,9 @@ jobhunt crm                             # http://127.0.0.1:4321
 - `jobhunt shortlist [--n N] [--no-mark]` — exports the top N scored roles to `data/shortlist.md`.
 
 ### CRM & Web UI
-- `jobhunt crm [--host 127.0.0.1] [--port 4321]` (alias `jobhunt serve`) — starts the embedded React workbench, split-pane detail view, company history tracker, Kanban pipeline, and JSON API.
+- `jobhunt crm [--host 127.0.0.1] [--port 4321]` (alias `jobhunt serve`) — starts the embedded React web app:
+  - **Actionable Dashboard (`/dashboard`)**: live queue of interview invites, ambiguous replies, and unrecognized employer emails needing action, on-demand **Scan inbox** button, stale applications (14d+), top shortlisted roles ready to apply, and an audit feed of auto-handled & archived confirmations/rejections.
+  - **Workbench (`/`) & Pipeline (`/pipeline`)**: tabs, search, filters, sortable columns, bulk status updates, split-pane job detail with company history ("Reapply ×N"), and Kanban stage board.
   - Bound to `127.0.0.1` by default, with DNS-rebinding `Host` checks and cross-origin mutation protection.
   - Keyboard shortcuts in the workbench: `j`/`k` navigate, `Enter` open details, `o` open posting, `a` applied, `s` shortlist, `x` skip, `/` search, `Esc` close.
 - `jobhunt list [--status S] [--min N] [--limit N] [--json] [--fields a,b]`

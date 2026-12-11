@@ -691,8 +691,12 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	if res.Archived > 0 {
 		archNote = fmt.Sprintf(", %d archived", res.Archived)
 	}
-	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s\n",
-		res.Scanned, hdrs, res.Provider, res.Related, archNote, dryNote)
+	actNote := ""
+	if res.Actionable > 0 {
+		actNote = fmt.Sprintf(", %d actionable", res.Actionable)
+	}
+	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s\n",
+		res.Scanned, hdrs, res.Provider, res.Related, actNote, archNote, dryNote)
 	for _, m := range res.Matches {
 		d := m.ReceivedAt
 		if len(d) >= 10 {
@@ -701,6 +705,8 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		tag := ""
 		if m.Archived {
 			tag = " [archived]"
+		} else if m.Actionable {
+			tag = " [actionable]"
 		}
 		fmt.Printf("  #%d %s — %s: %s (%s) %s%s  %q\n", m.JobID, m.Company, m.Title, m.Label, m.Confidence, d, tag, m.Evidence)
 	}
@@ -730,6 +736,7 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		Port:         actualPort,
 		CVNamePrefix: prof.EffectiveCVPrefix(),
 		Version:      version,
+		Paths:        paths,
 		StaticFS:     distFS,
 	})
 	httpSrv := &http.Server{

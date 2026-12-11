@@ -527,7 +527,7 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 		t.Fatalf("unexpected statuses: j1=%s j2=%s j3=%s", j1.Status, j2.Status, j3.Status)
 	}
 
-	// Privacy canary check across output and DB events.
+	// Privacy canary check across output, DB events, and inbox_items.
 	var evDetails []string
 	rows, _ := st.DB.Query("SELECT detail FROM events")
 	for rows.Next() {
@@ -536,9 +536,17 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 		evDetails = append(evDetails, d)
 	}
 	rows.Close()
-	combined, _ := json.Marshal(map[string]any{"res": res, "events": evDetails})
+	inboxItems, _ := st.ListInboxItems("all", 100)
+	combined, _ := json.Marshal(map[string]any{"res": res, "events": evDetails, "inboxItems": inboxItems})
 	if strings.Contains(string(combined), "CANARY") || strings.Contains(string(combined), expectedToken) {
-		t.Fatalf("privacy leak in JMAP output or events: %s", combined)
+		t.Fatalf("privacy leak in JMAP output, events, or inbox_items: %s", combined)
+	}
+	if len(inboxItems) != 3 {
+		t.Fatalf("expected 3 persisted inbox_items, got %d", len(inboxItems))
+	}
+	openItems, _ := st.ListInboxItems("open", 100)
+	if len(openItems) != 1 || openItems[0].Label != string(LabelNextStep) {
+		t.Fatalf("expected 1 open actionable item (next_step), got %+v", openItems)
 	}
 
 	// Protocol-level JMAP privacy verification.
@@ -781,8 +789,13 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if jRes.Archived != 2 {
-		t.Fatalf("expected 2 JMAP emails archived (M1, M3), got %d", jRes.Archived)
+	if jRes.Archived != 2 || jRes.Actionable != 1 {
+		t.Fatalf("expected 2 JMAP emails archived (M1, M3) and 1 actionable (M2), got archived=%d actionable=%d", jRes.Archived, jRes.Actionable)
+	}
+	openJ, _ := st2.ListInboxItems("open", 50)
+	handledJ, _ := st2.ListInboxItems("handled", 50)
+	if len(openJ) != 1 || openJ[0].Label != string(LabelNextStep) || len(handledJ) != 3 {
+		t.Fatalf("unexpected persisted inbox items: open=%+v handled=%+v", openJ, handledJ)
 	}
 	if len(setCalls) != 1 {
 		t.Fatalf("expected exactly 1 Email/set call, got %d", len(setCalls))

@@ -81,6 +81,24 @@ CREATE TABLE IF NOT EXISTS inbox_seen (
   job_id INTEGER,
   at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS inbox_items (
+  id INTEGER PRIMARY KEY,
+  message_hash TEXT NOT NULL UNIQUE,
+  job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+  company TEXT NOT NULL,
+  title TEXT NOT NULL,
+  label TEXT NOT NULL,
+  confidence TEXT NOT NULL,
+  evidence TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  archived INTEGER NOT NULL DEFAULT 0,
+  action_state TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS inbox_items_state ON inbox_items(action_state, received_at DESC);
+CREATE INDEX IF NOT EXISTS inbox_items_job ON inbox_items(job_id, received_at DESC);
 `
 
 type Backend string
@@ -873,6 +891,8 @@ func (s *Store) GetStats() (model.PipelineStats, error) {
 		v := int(math.Round(avg.Float64))
 		avgPtr = &v
 	}
+	var actionableInbox int
+	_ = s.DB.QueryRow("SELECT COUNT(*) FROM inbox_items WHERE action_state = 'open'").Scan(&actionableInbox)
 	return model.PipelineStats{
 		Counts:            counts,
 		Total:             total,
@@ -880,7 +900,130 @@ func (s *Store) GetStats() (model.PipelineStats, error) {
 		AddedLast7Days:    added7d,
 		TriagedCount:      triaged,
 		AvgShortlistScore: avgPtr,
+		ActionableInbox:   actionableInbox,
 	}, nil
+}
+
+func (s *Store) ListInboxItems(actionState string, limit int) ([]model.InboxItem, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	var rows *sql.Rows
+	var err error
+	baseSQL := `SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
+	                   i.label, i.confidence, i.evidence, i.received_at, i.archived, i.action_state, i.created_at, i.resolved_at
+	            FROM inbox_items i
+	            LEFT JOIN jobs j ON j.id = i.job_id`
+	if actionState == "open" {
+		rows, err = s.DB.Query(baseSQL+" WHERE i.action_state = 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+	} else if actionState == "handled" {
+		rows, err = s.DB.Query(baseSQL+" WHERE i.action_state != 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+	} else {
+		rows, err = s.DB.Query(baseSQL+" ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []model.InboxItem{}
+	for rows.Next() {
+		var it model.InboxItem
+		var jobStatus string
+		var archivedInt int
+		if err := rows.Scan(
+			&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &jobStatus,
+			&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archivedInt, &it.ActionState, &it.CreatedAt, &it.ResolvedAt,
+		); err != nil {
+			return nil, err
+		}
+		it.JobStatus = model.Status(jobStatus)
+		it.Archived = archivedInt != 0
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ResolveInboxItem(id int64, actionState string, jobStatus model.Status) (*model.InboxItem, error) {
+	if actionState != "open" && actionState != "done" && actionState != "dismissed" {
+		return nil, fmt.Errorf("invalid actionState %q", actionState)
+	}
+	if jobStatus != "" && !model.IsValidStatus(string(jobStatus)) {
+		return nil, fmt.Errorf("unknown status %q", jobStatus)
+	}
+	now := NowISO()
+	var jobID int64
+	err := s.WithTx(func(tx *sql.Tx) error {
+		if err := tx.QueryRow("SELECT job_id FROM inbox_items WHERE id = ?", id).Scan(&jobID); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: inbox item #%d", ErrNotFound, id)
+		} else if err != nil {
+			return err
+		}
+		var resolvedAt any
+		if actionState != "open" {
+			resolvedAt = now
+		}
+		if _, err := tx.Exec(
+			"UPDATE inbox_items SET action_state = ?, resolved_at = ? WHERE id = ?",
+			actionState, resolvedAt, id,
+		); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if jobStatus != "" && jobID > 0 {
+		if err := s.SetStatus(jobID, jobStatus, "you", "from inbox dashboard"); err != nil && !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	row := s.DB.QueryRow(
+		`SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
+		        i.label, i.confidence, i.evidence, i.received_at, i.archived, i.action_state, i.created_at, i.resolved_at
+		 FROM inbox_items i LEFT JOIN jobs j ON j.id = i.job_id WHERE i.id = ?`, id)
+	var it model.InboxItem
+	var stStr string
+	var archInt int
+	if err := row.Scan(
+		&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &stStr,
+		&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archInt, &it.ActionState, &it.CreatedAt, &it.ResolvedAt,
+	); err != nil {
+		return nil, err
+	}
+	it.JobStatus = model.Status(stStr)
+	it.Archived = archInt != 0
+	return &it, nil
+}
+
+func (s *Store) ListStaleAppliedJobs(staleDays int, limit int) ([]model.JobRow, error) {
+	if staleDays <= 0 {
+		staleDays = 14
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -staleDays).Format("2006-01-02T15:04:05.000Z")
+	rows, err := s.DB.Query(
+		"SELECT "+jobSelectColumns+` FROM jobs
+		 WHERE status = 'applied' AND COALESCE(applied_at, updated_at) <= ?
+		 ORDER BY COALESCE(applied_at, updated_at) ASC, id ASC LIMIT ?`,
+		cutoff, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.JobRow
+	for rows.Next() {
+		j, err := ScanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }
 
 type CreateManualJobInput struct {

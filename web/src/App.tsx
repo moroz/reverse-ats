@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowLeft } from "lucide-react";
+import { Dashboard } from "@/components/Dashboard";
 import { Header } from "@/components/Header";
 import { JobDetailPanel } from "@/components/JobDetail";
 import { PipelineBoard } from "@/components/PipelineBoard";
@@ -13,7 +14,15 @@ import { api } from "@/lib/api";
 import { parseFilters } from "@/lib/params";
 import { Link, RouterProvider, useRouter } from "@/lib/router";
 import { ThemeProvider } from "@/lib/theme";
-import type { JobDetailView, JobsPageResponse, MetaResponse, PipelineResponse, StatsResponse, TabKey } from "@/lib/types";
+import type {
+  InboxDashboardResponse,
+  JobDetailView,
+  JobsPageResponse,
+  MetaResponse,
+  PipelineResponse,
+  StatsResponse,
+  TabKey,
+} from "@/lib/types";
 
 const EMPTY_TABS: Record<TabKey, number> = {
   shortlisted: 0,
@@ -50,6 +59,39 @@ function WorkbenchPage({ stats, cvNamePrefix }: { stats: StatsResponse | null; c
       cvNamePrefix={cvNamePrefix}
     />
   );
+}
+
+function DashboardPage() {
+  const { refreshTick } = useRouter();
+  const toast = useToast();
+  const [data, setData] = useState<InboxDashboardResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .inbox()
+      .then((res) => !cancelled && setData(res))
+      .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshTick, toast]);
+
+  if (!data) {
+    return (
+      <div className="mx-auto max-w-6xl space-y-4 p-5">
+        <Skeleton className="h-10 w-64" />
+        <div className="grid grid-cols-4 gap-3">
+          <Skeleton className="h-24 rounded-xl" />
+          <Skeleton className="h-24 rounded-xl" />
+          <Skeleton className="h-24 rounded-xl" />
+          <Skeleton className="h-24 rounded-xl" />
+        </div>
+        <Skeleton className="h-56 w-full rounded-xl" />
+      </div>
+    );
+  }
+  return <Dashboard data={data} />;
 }
 
 function PipelinePage() {
@@ -150,7 +192,9 @@ function Shell() {
     <div className="flex h-dvh flex-col overflow-hidden">
       <Header stats={stats} />
       <div className="min-h-0 flex-1 overflow-hidden">
-        {pathname.startsWith("/pipeline") ? (
+        {pathname.startsWith("/dashboard") || pathname.startsWith("/inbox") ? (
+          <DashboardPage />
+        ) : pathname.startsWith("/pipeline") ? (
           <PipelinePage />
         ) : jobMatch ? (
           <JobPage id={Number(jobMatch[1])} cvNamePrefix={cvNamePrefix} />

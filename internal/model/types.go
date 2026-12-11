@@ -258,6 +258,24 @@ type PipelineStats struct {
 	AddedLast7Days    int            `json:"addedLast7Days"`
 	TriagedCount      int            `json:"triagedCount"`
 	AvgShortlistScore *int           `json:"avgShortlistScore"`
+	ActionableInbox   int            `json:"actionableInbox"`
+}
+
+type InboxItem struct {
+	ID          int64   `json:"id"`
+	MessageHash string  `json:"-"`
+	JobID       int64   `json:"jobId"`
+	Company     string  `json:"company"`
+	Title       string  `json:"title"`
+	JobStatus   Status  `json:"jobStatus"`
+	Label       string  `json:"label"`       // next_step | rejected | received | unknown
+	Confidence  string  `json:"confidence"`  // high | low
+	Evidence    string  `json:"evidence"`    // <= 80 chars, never raw subject/body
+	ReceivedAt  string  `json:"receivedAt"`
+	Archived    bool    `json:"archived"`
+	ActionState string  `json:"actionState"` // open | done | dismissed
+	CreatedAt   string  `json:"createdAt"`
+	ResolvedAt  *string `json:"resolvedAt"`
 }
 
 func FormatSalary(min, max *float64, currency, period *string) string {

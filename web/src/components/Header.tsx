@@ -38,7 +38,7 @@ export function Header({ stats }: { stats: StatsResponse | null }) {
           <span className="hidden text-xs font-normal text-muted-foreground 2xl:inline">reverse ATS</span>
         </Link>
 
-        <NavLinks />
+        <NavLinks actionableInbox={stats?.actionableInbox ?? 0} />
 
         <nav aria-label="Pipeline funnel" className="flex flex-wrap items-center gap-0.5">
           <Kpi label="Shortlisted" value={c?.shortlisted ?? "–"} href="/?tab=shortlisted" tone="text-violet-600 dark:text-violet-400" />

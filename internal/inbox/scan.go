@@ -31,6 +31,7 @@ type Match struct {
 	ReceivedAt string `json:"receivedAt"`
 	Applied    bool   `json:"applied"`
 	Archived   bool   `json:"archived"`
+	Actionable bool   `json:"actionable"`
 }
 
 type ScanOptions struct {
@@ -44,6 +45,7 @@ type ScanResult struct {
 	Scanned       int     `json:"scanned"`
 	Related       int     `json:"related"`
 	Archived      int     `json:"archived"`
+	Actionable    int     `json:"actionable"`
 	Matches       []Match `json:"matches"`
 	Provider      string  `json:"provider"` // "imap" | "jmap"
 	AliasMatching bool    `json:"aliasMatching"`
@@ -255,6 +257,13 @@ func shouldArchive(c Classification) bool {
 	return c.Confidence == "high" && (c.Label == LabelReceived || c.Label == LabelRejected)
 }
 
+func isActionable(c Classification) bool {
+	// High-confidence confirmations and rejections are auto-handled; everything else
+	// (interview invites / next_step, ambiguous rejections, unrecognized employer replies)
+	// surfaces on the actionable dashboard.
+	return !shouldArchive(c)
+}
+
 func scanMailboxView(
 	ctx context.Context,
 	st *store.Store,
@@ -264,21 +273,21 @@ func scanMailboxView(
 	aliasDomains []string,
 	opts ScanOptions,
 	matches *[]Match,
-) (scanned int, related int, archivedCount int, err error) {
+) (scanned int, related int, archivedCount int, actionableCount int, err error) {
 	ids, err := view.ListIDs(ctx, since)
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	scanned = len(ids)
 	if scanned == 0 {
-		return 0, 0, 0, nil
+		return 0, 0, 0, 0, nil
 	}
 
 	includeRecipients := len(aliasDomains) > 0
 	// Stage 1: routing headers only.
 	routing, err := view.FetchRouting(ctx, ids, includeRecipients)
 	if err != nil {
-		return scanned, 0, 0, err
+		return scanned, 0, 0, 0, err
 	}
 	type s1Entry struct {
 		hit      *Stage1Hit
@@ -301,13 +310,13 @@ func scanMailboxView(
 		}
 	}
 	if len(s1IDs) == 0 {
-		return scanned, 0, 0, nil
+		return scanned, 0, 0, 0, nil
 	}
 
 	// Stage 2: Subject, Date, Message-ID for Stage-1 hits only.
 	meta, err := view.FetchMetadata(ctx, s1IDs)
 	if err != nil {
-		return scanned, 0, 0, err
+		return scanned, 0, 0, 0, err
 	}
 	type bodyCandidate struct {
 		msg  stage2Msg
@@ -336,16 +345,17 @@ func scanMailboxView(
 		needBodyIDs = append(needBodyIDs, m.ID)
 	}
 	if len(needBody) == 0 {
-		return scanned, 0, 0, nil
+		return scanned, 0, 0, 0, nil
 	}
 
 	// Stage 3: bodies (first 150 KB) of plausible application mail, classified locally.
 	bodies, err := view.FetchBodies(ctx, needBodyIDs, 150000)
 	if err != nil {
-		return scanned, 0, 0, err
+		return scanned, 0, 0, 0, err
 	}
 	var toArchiveIDs []string
 	archiveMatchIdx := make(map[string]int)
+	archiveHashes := make(map[string]string)
 
 	for _, n := range needBody {
 		m := n.msg
@@ -365,11 +375,12 @@ func scanMailboxView(
 				fmt.Fprintf(os.Stderr, "  llm verify failed: %v\n", vErr)
 			}
 		}
-		if entry.hit.Kind == "platform" && (c.Label == LabelUnknown || c.Label == LabelReceived) && len(entry.hit.JobIDs) == 0 {
-			continue
-		}
 		receivedAt := parseEmailDate(m.Date)
 		willApply := !opts.DryRun
+		actionable := isActionable(c)
+		if actionable {
+			actionableCount++
+		}
 		matchIdx := len(*matches)
 		*matches = append(*matches, Match{
 			JobID:      job.ID,
@@ -380,19 +391,35 @@ func scanMailboxView(
 			Evidence:   c.Evidence,
 			ReceivedAt: receivedAt,
 			Applied:    willApply,
+			Actionable: actionable,
 		})
 		if willApply {
+			now := store.NowISO()
+			actionState := "done"
+			var resolvedAt any = now
+			if actionable {
+				actionState = "open"
+				resolvedAt = nil
+			}
 			if err := st.WithTx(func(tx *sql.Tx) error {
 				if _, err := tx.Exec(
 					"INSERT OR IGNORE INTO inbox_seen (message_hash, job_id, at) VALUES (?, ?, ?)",
-					n.hash, job.ID, store.NowISO(),
+					n.hash, job.ID, now,
+				); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(
+					`INSERT OR IGNORE INTO inbox_items
+					 (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at, resolved_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+					n.hash, job.ID, job.Company, job.Title, string(c.Label), c.Confidence, c.Evidence, receivedAt, actionState, now, resolvedAt,
 				); err != nil {
 					return err
 				}
 				detail := fmt.Sprintf(`%s (%s) %s: "%s"`, c.Label, c.Confidence, receivedAt[:10], c.Evidence)
 				return store.AddEventTx(tx, job.ID, "inbox", "inbox", detail)
 			}); err != nil {
-				return scanned, related, archivedCount, err
+				return scanned, related, archivedCount, actionableCount, err
 			}
 			if c.Label == LabelRejected && c.Confidence == "high" {
 				_ = st.SetStatus(job.ID, model.StatusRejected, "inbox", "email "+receivedAt[:10])
@@ -402,6 +429,7 @@ func scanMailboxView(
 			if opts.ArchiveHandled && shouldArchive(c) && view.CanArchive(m) {
 				toArchiveIDs = append(toArchiveIDs, m.ID)
 				archiveMatchIdx[m.ID] = matchIdx
+				archiveHashes[m.ID] = n.hash
 			}
 		}
 	}
@@ -411,14 +439,22 @@ func scanMailboxView(
 		if archErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: could not archive %d handled email(s): %v\n", len(toArchiveIDs)-len(doneIDs), archErr)
 		}
-		for _, id := range doneIDs {
-			if idx, ok := archiveMatchIdx[id]; ok {
-				(*matches)[idx].Archived = true
-				archivedCount++
-			}
+		if len(doneIDs) > 0 {
+			_ = st.WithTx(func(tx *sql.Tx) error {
+				for _, id := range doneIDs {
+					if idx, ok := archiveMatchIdx[id]; ok {
+						(*matches)[idx].Archived = true
+						archivedCount++
+					}
+					if h, ok := archiveHashes[id]; ok {
+						_, _ = tx.Exec("UPDATE inbox_items SET archived = 1 WHERE message_hash = ?", h)
+					}
+				}
+				return nil
+			})
 		}
 	}
-	return scanned, related, archivedCount, nil
+	return scanned, related, archivedCount, actionableCount, nil
 }
 
 type imapMailboxView struct {
@@ -667,10 +703,11 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			includeIDs: inc, excludeIDs: exc,
 			inboxID: inboxID, archiveID: archiveID,
 		}
-		scanned, related, archived, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
+		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
 		res.Scanned = scanned
 		res.Related = related
 		res.Archived = archived
+		res.Actionable = actionable
 		return res, err
 	}
 
@@ -689,10 +726,11 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			archiveEnabled: opts.ArchiveHandled && !opts.DryRun,
 			archiveMailbox: archiveMailbox,
 		}
-		scanned, related, archived, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
+		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
 		res.Scanned += scanned
 		res.Related += related
 		res.Archived += archived
+		res.Actionable += actionable
 		if err != nil {
 			return res, err
 		}

@@ -114,4 +114,44 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "# Shortlist") {
 		t.Fatalf("shortlist.md failed: code=%d body=%q", rec.Code, rec.Body.String())
 	}
+
+	// 8. Inbox dashboard lists actionable items & resolves them (with optional job status update).
+	_, err = st.DB.Exec(
+		`INSERT INTO inbox_items (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at)
+		 VALUES ('h1', 1, 'ClickHouse', 'Senior Go Engineer', 'next_step', 'high', 'schedule an interview', '2026-12-10T10:00:00Z', 0, 'open', '2026-12-10T10:00:00Z'),
+		        ('h2', 2, 'ClickHouse', 'Staff Engineer', 'received', 'high', 'application received', '2026-12-09T10:00:00Z', 1, 'done', '2026-12-09T10:00:00Z')`,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/inbox", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/inbox status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dash struct {
+		Actionable []InboxItemView `json:"actionable"`
+		Handled    []InboxItemView `json:"handled"`
+		Counts     map[string]int  `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dash); err != nil {
+		t.Fatal(err)
+	}
+	if len(dash.Actionable) != 1 || len(dash.Handled) != 1 || dash.Counts["archived"] != 1 {
+		t.Fatalf("unexpected dashboard payload: %+v", dash)
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, "http://127.0.0.1:4321/api/inbox/1", strings.NewReader(`{"actionState":"done","jobStatus":"interviewing"}`))
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/inbox/1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	j1, _ := st.GetJob(1)
+	if j1.Status != model.StatusInterviewing {
+		t.Fatalf("expected job #1 moved to interviewing, got %s", j1.Status)
+	}
 }

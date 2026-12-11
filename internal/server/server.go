@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
@@ -26,6 +28,7 @@ type Options struct {
 	Port         int
 	CVNamePrefix string
 	Version      string
+	Paths        config.Paths
 	StaticFS     fs.FS
 	TimeZone     *time.Location
 }
@@ -115,6 +118,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/pipeline", s.handlePipeline)
 	s.mux.HandleFunc("GET /api/shortlist.md", s.handleShortlistMD)
 	s.mux.HandleFunc("POST /api/ingest", s.handleIngest)
+	s.mux.HandleFunc("GET /api/inbox", s.handleInboxDashboard)
+	s.mux.HandleFunc("PATCH /api/inbox/{id}", s.handleResolveInboxItem)
+	s.mux.HandleFunc("POST /api/inbox/scan", s.handleInboxScan)
 	s.mux.HandleFunc("/", s.handleSPA)
 }
 
@@ -407,6 +413,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"addedLast7Days":    stats.AddedLast7Days,
 		"triagedCount":      stats.TriagedCount,
 		"avgShortlistScore": stats.AvgShortlistScore,
+		"actionableInbox":   stats.ActionableInbox,
 		"tabs":              tabs,
 	})
 }
@@ -824,6 +831,188 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
+}
+
+type InboxItemView struct {
+	ID          int64  `json:"id"`
+	JobID       int64  `json:"jobId"`
+	Company     string `json:"company"`
+	Title       string `json:"title"`
+	JobStatus   string `json:"jobStatus"`
+	Label       string `json:"label"`
+	Confidence  string `json:"confidence"`
+	Evidence    string `json:"evidence"`
+	ReceivedAt  string `json:"receivedAt"`
+	ReceivedRel string `json:"receivedRel"`
+	Archived    bool   `json:"archived"`
+	ActionState string `json:"actionState"`
+}
+
+func (s *Server) toInboxViews(items []model.InboxItem) []InboxItemView {
+	out := make([]InboxItemView, len(items))
+	for i, it := range items {
+		out[i] = InboxItemView{
+			ID:          it.ID,
+			JobID:       it.JobID,
+			Company:     it.Company,
+			Title:       it.Title,
+			JobStatus:   string(it.JobStatus),
+			Label:       it.Label,
+			Confidence:  it.Confidence,
+			Evidence:    it.Evidence,
+			ReceivedAt:  s.formatDateTime(it.ReceivedAt),
+			ReceivedRel: s.formatRelativeDay(it.ReceivedAt),
+			Archived:    it.Archived,
+			ActionState: it.ActionState,
+		}
+	}
+	return out
+}
+
+func (s *Server) handleInboxDashboard(w http.ResponseWriter, r *http.Request) {
+	staleDays, _ := strconv.Atoi(r.URL.Query().Get("staleDays"))
+	if staleDays <= 0 {
+		staleDays = 14
+	}
+	openItems, err := s.store.ListInboxItems("open", 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	handledItems, err := s.store.ListInboxItems("handled", 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	staleRows, err := s.store.ListStaleAppliedJobs(staleDays, 50)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	staleViews, err := s.toListViews(staleRows)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	topRows, err := s.store.ListJobs(store.ListJobsFilter{
+		Status: model.StatusShortlisted,
+		Sort:   store.SortScore,
+		Dir:    store.DirDesc,
+		Limit:  8,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	topViews, err := s.toListViews(topRows)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	nextStepCount := 0
+	needsReviewCount := 0
+	for _, it := range openItems {
+		if it.Label == string(inbox.LabelNextStep) {
+			nextStepCount++
+		} else {
+			needsReviewCount++
+		}
+	}
+	archivedCount := 0
+	for _, it := range handledItems {
+		if it.Archived {
+			archivedCount++
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"actionable":     s.toInboxViews(openItems),
+		"handled":        s.toInboxViews(handledItems),
+		"staleApplied":   staleViews,
+		"topShortlisted": topViews,
+		"counts": map[string]int{
+			"open":         len(openItems),
+			"nextStep":     nextStepCount,
+			"needsReview":  needsReviewCount,
+			"handled":      len(handledItems),
+			"archived":     archivedCount,
+			"staleApplied": len(staleViews),
+		},
+	})
+}
+
+func (s *Server) handleResolveInboxItem(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(r.PathValue("id"))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "id must be a positive integer")
+		return
+	}
+	body, err := readJSONMap(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Expected a JSON object")
+		return
+	}
+	state, _ := body["actionState"].(string)
+	if state == "" {
+		state = "done"
+	}
+	var jobStatus model.Status
+	if rawSt, ok := body["jobStatus"].(string); ok && rawSt != "" {
+		if !model.IsValidStatus(rawSt) {
+			writeJSONError(w, http.StatusBadRequest, "jobStatus must be a valid status")
+			return
+		}
+		jobStatus = model.Status(rawSt)
+	}
+	item, err := s.store.ResolveInboxItem(id, state, jobStatus)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Inbox item #%d not found", id))
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	views := s.toInboxViews([]model.InboxItem{*item})
+	writeJSON(w, http.StatusOK, views[0])
+}
+
+func (s *Server) handleInboxScan(w http.ResponseWriter, r *http.Request) {
+	paths := s.opts.Paths
+	if paths.Home == "" {
+		paths = config.ResolvePaths()
+	}
+	cfg, err := config.LoadInbox(paths)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sinceDays := 60
+	dryRun := false
+	if r.Body != nil {
+		if body, err := readJSONMap(r); err == nil {
+			if sd, ok := parseOptionalFloat(body["sinceDays"]); ok && sd != nil && *sd >= 1 && *sd <= 365 {
+				sinceDays = int(*sd)
+			}
+			if dr, ok := body["dryRun"].(bool); ok {
+				dryRun = dr
+			}
+			if arch, ok := body["archive"].(bool); ok {
+				cfg.ArchiveHandled = arch
+			}
+		}
+	}
+	res, err := inbox.Scan(r.Context(), s.store, inbox.ScanOptions{
+		InboxConfig: cfg,
+		SinceDays:   sinceDays,
+		DryRun:      dryRun,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
