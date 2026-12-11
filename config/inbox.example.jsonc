@@ -1,4 +1,4 @@
-// Privacy-gated, read-only inbox scan settings (Fastmail JMAP or IMAP).
+// Privacy-gated inbox scan settings (Fastmail JMAP or IMAP).
 // Secrets (FASTMAIL_API_TOKEN or IMAP_PASSWORD) ALWAYS live in ~/.config/jobhunt/secrets.env, never here.
 {
   // "auto" uses JMAP when FASTMAIL_API_TOKEN (or JMAP_TOKEN) is set,
@@ -20,5 +20,12 @@
 
   // If true, high-confidence interview invites ("next_step") automatically advance
   // jobs from "applied" -> "interviewing". When false, they add a timeline event only.
-  "autoInterviewing": false
+  "autoInterviewing": false,
+
+  // If true, archive high-confidence application confirmations ("received") and rejections ("rejected")
+  // out of INBOX into archiveMailbox. Interview invites ("next_step") always stay in INBOX.
+  // Note: for Fastmail JMAP, archiving requires Mail read+write scope on your API token.
+  // Set to false (or pass --no-archive) for strictly read-only mode.
+  "archiveHandled": true,
+  "archiveMailbox": "Archive"
 }

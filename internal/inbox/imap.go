@@ -14,9 +14,10 @@ import (
 	"time"
 )
 
-// ImapClient is a deliberately tiny, read-only IMAP client with zero third-party deps.
-// It can ONLY issue CAPABILITY, LOGIN/AUTHENTICATE PLAIN, EXAMINE, UID SEARCH SINCE,
-// UID FETCH with BODY.PEEK, and LOGOUT. It never modifies flags, moves, or deletes mail.
+// ImapClient is a deliberately tiny IMAP client with zero third-party deps.
+// By default it operates read-only (EXAMINE + BODY.PEEK). When archiving is enabled
+// for INBOX, it uses SELECT and moves only matched confirmations/rejections to Archive
+// (via UID MOVE, or UID COPY + \Deleted + EXPUNGE) without ever marking mail \Seen.
 type ImapClient struct {
 	conn         net.Conn
 	r            *bufio.Reader
@@ -187,6 +188,70 @@ func (c *ImapClient) Examine(mailbox string) error {
 	}
 	_, err = c.cmd("EXAMINE " + qm)
 	return err
+}
+
+// Select opens a mailbox read-write (used only on INBOX when archiving handled outcomes).
+func (c *ImapClient) Select(mailbox string) error {
+	qm, err := imapQuote(mailbox)
+	if err != nil {
+		return err
+	}
+	_, err = c.cmd("SELECT " + qm)
+	return err
+}
+
+func (c *ImapClient) hasCapability(capName string) bool {
+	want := strings.ToUpper(capName)
+	for _, tok := range strings.Fields(strings.ToUpper(c.capabilities)) {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+// ArchiveUIDs moves the given UIDs from the currently selected mailbox to archiveMailbox.
+func (c *ImapClient) ArchiveUIDs(uids []int, archiveMailbox string) error {
+	if len(uids) == 0 {
+		return nil
+	}
+	qDst, err := imapQuote(archiveMailbox)
+	if err != nil {
+		return err
+	}
+	useMove := c.hasCapability("MOVE")
+	useUIDPlus := c.hasCapability("UIDPLUS")
+
+	for i := 0; i < len(uids); i += 100 {
+		chunk := uids[i:min(i+100, len(uids))]
+		sIDs := make([]string, len(chunk))
+		for k, id := range chunk {
+			sIDs[k] = strconv.Itoa(id)
+		}
+		seqSet := strings.Join(sIDs, ",")
+		if useMove {
+			if _, err := c.cmd(fmt.Sprintf("UID MOVE %s %s", seqSet, qDst)); err != nil {
+				return err
+			}
+			continue
+		}
+		if _, err := c.cmd(fmt.Sprintf("UID COPY %s %s", seqSet, qDst)); err != nil {
+			return err
+		}
+		if _, err := c.cmd(fmt.Sprintf(`UID STORE %s +FLAGS.SILENT (\Deleted)`, seqSet)); err != nil {
+			return err
+		}
+		if useUIDPlus {
+			if _, err := c.cmd("UID EXPUNGE " + seqSet); err != nil {
+				return err
+			}
+		} else {
+			if _, err := c.cmd("EXPUNGE"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *ImapClient) UIDSearchSince(since time.Time) ([]int, error) {

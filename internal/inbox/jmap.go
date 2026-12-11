@@ -34,14 +34,17 @@ type JmapRoutingRecord struct {
 }
 
 type JmapMetadataRecord struct {
-	ID        string
-	Subject   string
-	Date      string
-	MessageID string
+	ID         string
+	Subject    string
+	Date       string
+	MessageID  string
+	MailboxIDs map[string]bool
 }
 
-// JmapClient is a tiny, read-only JMAP client (RFC 8620/8621).
-// It ONLY invokes Mailbox/get, Email/query, and Email/get.
+// JmapClient is a tiny JMAP client (RFC 8620/8621).
+// It issues Mailbox/get, Email/query, Email/get, and (only when archiving is enabled)
+// Email/set update to move matched confirmations/rejections from INBOX to Archive.
+// It never destroys/deletes mail, sends mail, or modifies read flags.
 type JmapClient struct {
 	sessionURL string
 	token      string
@@ -108,8 +111,8 @@ func (c *JmapClient) Connect(ctx context.Context) error {
 }
 
 func (c *JmapClient) call(ctx context.Context, method string, args map[string]any) (map[string]any, error) {
-	if method != "Mailbox/get" && method != "Email/query" && method != "Email/get" {
-		return nil, fmt.Errorf("JMAP method %q forbidden (read-only client)", method)
+	if method != "Mailbox/get" && method != "Email/query" && method != "Email/get" && method != "Email/set" {
+		return nil, fmt.Errorf("JMAP method %q forbidden", method)
 	}
 	if c.apiURL == "" || c.accountID == "" {
 		return nil, errors.New("JmapClient not connected")
@@ -197,11 +200,7 @@ func (c *JmapClient) GetMailboxes(ctx context.Context) ([]JmapMailbox, error) {
 	return out, nil
 }
 
-func (c *JmapClient) ResolveMailboxFilter(ctx context.Context, requested []string) (includeIDs []string, excludeIDs []string, err error) {
-	boxes, err := c.GetMailboxes(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
+func (c *JmapClient) ResolveMailboxFilterFrom(boxes []JmapMailbox, requested []string) (includeIDs []string, excludeIDs []string) {
 	var norm []string
 	allMode := false
 	for _, r := range requested {
@@ -221,7 +220,7 @@ func (c *JmapClient) ResolveMailboxFilter(ctx context.Context, requested []strin
 				excludeIDs = append(excludeIDs, b.ID)
 			}
 		}
-		return nil, excludeIDs, nil
+		return nil, excludeIDs
 	}
 	seen := make(map[string]struct{})
 	for _, want := range norm {
@@ -234,7 +233,78 @@ func (c *JmapClient) ResolveMailboxFilter(ctx context.Context, requested []strin
 			}
 		}
 	}
-	return includeIDs, nil, nil
+	return includeIDs, nil
+}
+
+func (c *JmapClient) ResolveMailboxFilter(ctx context.Context, requested []string) (includeIDs []string, excludeIDs []string, err error) {
+	boxes, err := c.GetMailboxes(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	inc, exc := c.ResolveMailboxFilterFrom(boxes, requested)
+	return inc, exc, nil
+}
+
+// ResolveArchiveMailboxes finds the inbox and archive mailbox IDs from the account mailbox list.
+func ResolveArchiveMailboxes(boxes []JmapMailbox, archiveName string) (inboxID string, archiveID string) {
+	wantArchive := strings.ToLower(strings.TrimSpace(archiveName))
+	if wantArchive == "" {
+		wantArchive = "archive"
+	}
+	for _, b := range boxes {
+		if inboxID == "" && (strings.EqualFold(b.Role, "inbox") || strings.EqualFold(b.Name, "INBOX")) {
+			inboxID = b.ID
+		}
+		if strings.EqualFold(b.Name, wantArchive) {
+			archiveID = b.ID
+		}
+	}
+	if archiveID == "" && wantArchive == "archive" {
+		for _, b := range boxes {
+			if strings.EqualFold(b.Role, "archive") {
+				archiveID = b.ID
+				break
+			}
+		}
+	}
+	return inboxID, archiveID
+}
+
+// ArchiveEmails moves the specified email IDs out of inboxID and into archiveID without changing flags.
+func (c *JmapClient) ArchiveEmails(ctx context.Context, ids []string, inboxID, archiveID string) ([]string, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if inboxID == "" || archiveID == "" {
+		return nil, errors.New("cannot archive: inbox or archive mailbox not found")
+	}
+	var archived []string
+	for i := 0; i < len(ids); i += 100 {
+		chunk := ids[i:min(i+100, len(ids))]
+		updates := make(map[string]any, len(chunk))
+		for _, id := range chunk {
+			updates[id] = map[string]any{
+				"mailboxIds/" + inboxID:   nil,
+				"mailboxIds/" + archiveID: true,
+			}
+		}
+		res, err := c.call(ctx, "Email/set", map[string]any{
+			"update": updates,
+		})
+		if err != nil {
+			return archived, err
+		}
+		updated, _ := res["updated"].(map[string]any)
+		for _, id := range chunk {
+			if _, ok := updated[id]; ok {
+				archived = append(archived, id)
+			}
+		}
+		if notUpdated, ok := res["notUpdated"].(map[string]any); ok && len(notUpdated) > 0 && len(archived) == 0 {
+			return archived, fmt.Errorf("JMAP Email/set rejected %d email(s)", len(notUpdated))
+		}
+	}
+	return archived, nil
 }
 
 func (c *JmapClient) QueryEmailIDs(ctx context.Context, since time.Time, includeIDs, excludeIDs []string, maxIDs int) ([]string, error) {
@@ -374,14 +444,14 @@ func (c *JmapClient) FetchRouting(ctx context.Context, ids []string, includeReci
 	return out, nil
 }
 
-// FetchMetadata fetches Subject, receivedAt, and Message-ID for Stage-1 hits only (Stage 2).
+// FetchMetadata fetches Subject, receivedAt, Message-ID, and mailboxIds for Stage-1 hits only (Stage 2).
 func (c *JmapClient) FetchMetadata(ctx context.Context, ids []string) ([]JmapMetadataRecord, error) {
 	var out []JmapMetadataRecord
 	for i := 0; i < len(ids); i += 200 {
 		chunk := ids[i:min(i+200, len(ids))]
 		res, err := c.call(ctx, "Email/get", map[string]any{
 			"ids":        chunk,
-			"properties": []string{"id", "subject", "receivedAt", "messageId"},
+			"properties": []string{"id", "subject", "receivedAt", "messageId", "mailboxIds"},
 		})
 		if err != nil {
 			return nil, err
@@ -402,7 +472,16 @@ func (c *JmapClient) FetchMetadata(ctx context.Context, ids []string) ([]JmapMet
 			if mids, ok := e["messageId"].([]any); ok && len(mids) > 0 {
 				mid, _ = mids[0].(string)
 			}
-			out = append(out, JmapMetadataRecord{ID: id, Subject: subj, Date: date, MessageID: mid})
+			var mbIDs map[string]bool
+			if rawMB, ok := e["mailboxIds"].(map[string]any); ok {
+				mbIDs = make(map[string]bool, len(rawMB))
+				for k, v := range rawMB {
+					if b, ok := v.(bool); ok && b {
+						mbIDs[k] = true
+					}
+				}
+			}
+			out = append(out, JmapMetadataRecord{ID: id, Subject: subj, Date: date, MessageID: mid, MailboxIDs: mbIDs})
 		}
 	}
 	return out, nil

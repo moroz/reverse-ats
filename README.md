@@ -2,7 +2,7 @@
 
 A single-binary, local-first **reverse ATS** written in Go with an embedded React web UI.
 
-`jobhunt` manages your job offers — it **does not** scrape job boards or auto-apply. Feed postings in via the open JSONL contract (`schemas/job.schema.json`), HTTP API, or manual entry; `jobhunt` **deduplicates**, **prefilters** with deterministic rules, **triages** with your chosen LLM (or coding agent), gives you a fast **reverse-ATS CRM & Kanban web UI** for the 10–20 roles you actually apply to, and runs a **privacy-gated, read-only inbox scan** (Fastmail/JMAP or IMAP) to pick up rejections and interview invites automatically.
+`jobhunt` manages your job offers — it **does not** scrape job boards or auto-apply. Feed postings in via the open JSONL contract (`schemas/job.schema.json`), HTTP API, or manual entry; `jobhunt` **deduplicates**, **prefilters** with deterministic rules, **triages** with your chosen LLM (or coding agent), gives you a fast **reverse-ATS CRM & Kanban web UI** for the 10–20 roles you actually apply to, and runs a **privacy-gated inbox scan** (Fastmail/JMAP or IMAP) to pick up rejections and interview invites—and optionally archive handled confirmations and rejections out of INBOX.
 
 ## Highlights
 
@@ -10,7 +10,7 @@ A single-binary, local-first **reverse ATS** written in Go with an embedded Reac
 - **Local SQLite or remote Turso/libSQL** — works out of the box with a local WAL SQLite file (`data/jobhunt.db`), or syncs to Turso via a zero-CGO pure-Go Hrana v2 HTTP driver (`TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`).
 - **Bring-your-own-ingestion** — drop `.jsonl` files into `data/raw/`, pipe JSONL into `jobhunt ingest -`, POST to `/api/ingest`, or add jobs manually in the UI/CLI.
 - **Anti-spam by design** — deterministic prefiltering before LLM scoring, manual applications only, and company history surfacing ("Reapply ×N" & prior outcomes at the same employer).
-- **Privacy-gated, read-only inbox scan** — 3-stage JMAP/IMAP scanner that only fetches `From` (plus optional per-company recipient alias headers) across your mailbox, fetches subjects/bodies *only* for applied employers, classifies locally with EN/NL regexes, and verifies zero canary leaks at the protocol level.
+- **Privacy-gated inbox scan** — 3-stage JMAP/IMAP scanner that only fetches `From` (plus optional per-company recipient alias headers) across your mailbox, fetches subjects/bodies *only* for applied employers, classifies locally with EN/NL regexes, archives high-confidence confirmations and rejections out of INBOX (while keeping interview invites in INBOX), and verifies zero canary leaks at the protocol level.
 
 ```
   your collectors / JSONL / stdin / manual add
@@ -73,11 +73,11 @@ jobhunt crm                             # http://127.0.0.1:4321
 - `jobhunt stats`
 
 ### Privacy-gated Inbox Scan
-- `jobhunt inbox [--since DAYS] [--dry-run] [--llm-verify] [--json]`
-  - Strictly read-only: JMAP uses only `Mailbox/get`, `Email/query`, `Email/get`; IMAP uses `EXAMINE` and `BODY.PEEK`.
+- `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--dry-run] [--llm-verify] [--json]`
   - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` is configured). Unrelated emails never have their subject or body fetched, logged, or stored.
   - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only.
   - Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
+  - **Archiving handled outcomes (`archiveHandled: true` in `config/inbox.jsonc` or `--archive`):** moves high-confidence application confirmations (`received`) and rejections (`rejected`) out of `INBOX` into `Archive` (via JMAP `Email/set` patch or IMAP `UID MOVE` / `COPY+EXPUNGE`), without ever deleting mail, marking mail read, or touching interview invites (`next_step`) or unrelated messages. Pass `--no-archive` (or set `"archiveHandled": false`) for strictly read-only mode (`EXAMINE` / no `Email/set`).
   - Optional `--llm-verify` sends only matched, ambiguous emails after redacting emails, URLs, phone numbers, and IBANs.
 
 ## Database configuration

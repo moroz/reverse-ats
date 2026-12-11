@@ -86,11 +86,15 @@ func startFakeImap(t *testing.T, messages []string) (port int, getLog func() []s
 					upper := strings.ToUpper(cmd)
 					switch {
 					case strings.HasPrefix(upper, "CAPABILITY"):
-						_, _ = fmt.Fprintf(c, "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR\r\n%s OK\r\n", tag)
+						_, _ = fmt.Fprintf(c, "* CAPABILITY IMAP4rev1 AUTH=PLAIN SASL-IR MOVE UIDPLUS\r\n%s OK\r\n", tag)
 					case strings.HasPrefix(upper, "LOGIN"):
 						_, _ = fmt.Fprintf(c, "%s OK logged in\r\n", tag)
 					case strings.HasPrefix(upper, "EXAMINE"):
 						_, _ = fmt.Fprintf(c, "* %d EXISTS\r\n%s OK [READ-ONLY] done\r\n", len(messages), tag)
+					case strings.HasPrefix(upper, "SELECT"):
+						_, _ = fmt.Fprintf(c, "* %d EXISTS\r\n%s OK [READ-WRITE] done\r\n", len(messages), tag)
+					case strings.HasPrefix(upper, "UID MOVE"):
+						_, _ = fmt.Fprintf(c, "%s OK moved\r\n", tag)
 					case strings.HasPrefix(upper, "UID SEARCH"):
 						var ids []string
 						for i := range messages {
@@ -449,6 +453,9 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 							if props["messageId"] {
 								item["messageId"] = e.MessageID
 							}
+							if props["mailboxIds"] {
+								item["mailboxIds"] = e.Mailboxes
+							}
 							if props["bodyValues"] {
 								bv := map[string]any{}
 								if e.TextBody != "" {
@@ -465,6 +472,13 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 						}
 					}
 					responses = append(responses, []any{"Email/get", map[string]any{"accountId": "acc-1", "list": list}, callID})
+				case "Email/set":
+					upd, _ := args["update"].(map[string]any)
+					updated := map[string]any{}
+					for id := range upd {
+						updated[id] = nil
+					}
+					responses = append(responses, []any{"Email/set", map[string]any{"accountId": "acc-1", "updated": updated}, callID})
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"methodResponses": responses})
@@ -563,5 +577,223 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 	})
 	if err != nil || len(res2.Matches) != 0 {
 		t.Fatalf("expected 0 new matches on rescan, got %+v err=%v", res2, err)
+	}
+}
+
+func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
+	// 1. IMAP archiving: archives confirmation (#1) + rejection (#2), leaves interview invite (#3) & unrelated (#4) untouched.
+	imapMsgs := []string{
+		makeRFC5322(1, "Acme <careers@acme.com>", "Application received", "Thank you for applying to Acme. We have received your application.", "", ""),
+		makeRFC5322(2, "Globex <careers@globex.com>", "Application update", "We regret to inform you that we will not be moving forward.", "", ""),
+		makeRFC5322(3, "Initech <jobs@initech.com>", "Interview invite", "We would love to schedule an interview next week.", "", ""),
+		makeRFC5322(4, "Mom <mom@gmail.com>", "PRIVATE-CANARY-SUBJ", "PRIVATE-CANARY-BODY", "", ""),
+	}
+	port, getLog, closeFn := startFakeImap(t, imapMsgs)
+	defer closeFn()
+
+	setCleanInboxEnv(t, map[string]string{
+		"IMAP_HOST":     "127.0.0.1",
+		"IMAP_PORT":     strconv.Itoa(port),
+		"IMAP_TLS":      "false",
+		"IMAP_USER":     "me",
+		"IMAP_PASSWORD": "pw",
+	})
+
+	st, _ := store.OpenMemory()
+	defer st.Close()
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/jobs/1", Title: "Senior Engineer", Company: "Acme"},
+		{Source: "manual", URL: "https://globex.com/jobs/2", Title: "Staff Engineer", Company: "Globex"},
+		{Source: "manual", URL: "https://initech.com/jobs/3", Title: "Backend Engineer", Company: "Initech"},
+	})
+	for _, id := range []int64{1, 2, 3} {
+		_ = st.SetStatus(id, model.StatusApplied, "cli", "")
+	}
+
+	// Dry run must NOT archive or SELECT read-write.
+	dryRes, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{ArchiveHandled: true, ArchiveMailbox: "Archive"},
+		SinceDays:   30,
+		DryRun:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dryRes.Archived != 0 {
+		t.Fatalf("dry run should archive 0, got %d", dryRes.Archived)
+	}
+	for _, l := range getLog() {
+		if strings.Contains(strings.ToUpper(l), "UID MOVE") || strings.Contains(strings.ToUpper(l), "SELECT ") {
+			t.Fatalf("dry run issued write IMAP command: %s", l)
+		}
+	}
+
+	// Real run archives ONLY UIDs 1 (received) and 2 (rejected), keeping 3 (next_step) and 4 (unrelated) in INBOX.
+	res, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{ArchiveHandled: true, ArchiveMailbox: "Archive"},
+		SinceDays:   30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Archived != 2 {
+		t.Fatalf("expected 2 archived emails, got %d (%+v)", res.Archived, res.Matches)
+	}
+	var moveLines []string
+	for _, l := range getLog() {
+		if strings.Contains(strings.ToUpper(l), "UID MOVE") {
+			moveLines = append(moveLines, l)
+		}
+	}
+	if len(moveLines) != 1 || !strings.Contains(moveLines[0], `UID MOVE 1,2 "Archive"`) {
+		t.Fatalf("expected single UID MOVE for UIDs 1,2 only, got %v", moveLines)
+	}
+	for _, m := range res.Matches {
+		if m.Label == LabelNextStep && m.Archived {
+			t.Fatalf("interview invite must stay in INBOX: %+v", m)
+		}
+		if (m.Label == LabelReceived || m.Label == LabelRejected) && !m.Archived {
+			t.Fatalf("expected confirmation/rejection to be archived: %+v", m)
+		}
+	}
+
+	// 2. JMAP archiving: archives INBOX confirmation (M1) + INBOX rejection (M3), skips already-archived (M4) and interview invite (M2).
+	var mu sync.Mutex
+	var setCalls []map[string]any
+	var jmapSrv *httptest.Server
+	jmapSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/jmap/session" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiUrl":          jmapSrv.URL + "/jmap/api",
+				"primaryAccounts": map[string]string{jmapMailCap: "acc-1"},
+			})
+			return
+		}
+		var body struct {
+			MethodCalls [][]json.RawMessage `json:"methodCalls"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var responses [][]any
+		for _, mc := range body.MethodCalls {
+			var method, callID string
+			var args map[string]any
+			_ = json.Unmarshal(mc[0], &method)
+			_ = json.Unmarshal(mc[1], &args)
+			_ = json.Unmarshal(mc[2], &callID)
+			switch method {
+			case "Mailbox/get":
+				responses = append(responses, []any{"Mailbox/get", map[string]any{
+					"list": []map[string]any{
+						{"id": "mb-inbox", "name": "Inbox", "role": "inbox"},
+						{"id": "mb-archive", "name": "Archive", "role": "archive"},
+					},
+				}, callID})
+			case "Email/query":
+				responses = append(responses, []any{"Email/query", map[string]any{"ids": []string{"M1", "M2", "M3", "M4"}}, callID})
+			case "Email/get":
+				propsAny, _ := args["properties"].([]any)
+				props := map[string]bool{}
+				for _, p := range propsAny {
+					if ps, ok := p.(string); ok {
+						props[ps] = true
+					}
+				}
+				idsAny, _ := args["ids"].([]any)
+				all := map[string]map[string]any{
+					"M1": {
+						"id": "M1", "from": []map[string]string{{"name": "Acme", "email": "careers@acme.com"}},
+						"subject": "Received", "receivedAt": "2026-12-08T10:00:00Z", "messageId": []string{"j1@acme.com"},
+						"mailboxIds": map[string]bool{"mb-inbox": true},
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "Thank you for applying. We have received your application."}},
+					},
+					"M2": {
+						"id": "M2", "from": []map[string]string{{"name": "Initech", "email": "jobs@initech.com"}},
+						"subject": "Interview", "receivedAt": "2026-12-08T11:00:00Z", "messageId": []string{"j2@initech.com"},
+						"mailboxIds": map[string]bool{"mb-inbox": true},
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We would love to schedule an interview next week."}},
+					},
+					"M3": {
+						"id": "M3", "from": []map[string]string{{"name": "Globex", "email": "careers@globex.com"}},
+						"subject": "Update", "receivedAt": "2026-12-08T12:00:00Z", "messageId": []string{"j3@globex.com"},
+						"mailboxIds": map[string]bool{"mb-inbox": true},
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We regret to inform you that we will not be moving forward."}},
+					},
+					"M4": {
+						"id": "M4", "from": []map[string]string{{"name": "Acme", "email": "careers@acme.com"}},
+						"subject": "Already archived", "receivedAt": "2026-12-07T10:00:00Z", "messageId": []string{"j4@acme.com"},
+						"mailboxIds": map[string]bool{"mb-archive": true},
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We have received your application."}},
+					},
+				}
+				var list []map[string]any
+				for _, idAny := range idsAny {
+					id, _ := idAny.(string)
+					if src, ok := all[id]; ok {
+						item := map[string]any{"id": id}
+						for k := range props {
+							if v, exists := src[k]; exists {
+								item[k] = v
+							}
+						}
+						list = append(list, item)
+					}
+				}
+				responses = append(responses, []any{"Email/get", map[string]any{"list": list}, callID})
+			case "Email/set":
+				mu.Lock()
+				setCalls = append(setCalls, args)
+				mu.Unlock()
+				upd, _ := args["update"].(map[string]any)
+				updated := map[string]any{}
+				for id := range upd {
+					updated[id] = nil
+				}
+				responses = append(responses, []any{"Email/set", map[string]any{"updated": updated}, callID})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"methodResponses": responses})
+	}))
+	defer jmapSrv.Close()
+
+	setCleanInboxEnv(t, map[string]string{
+		"FASTMAIL_API_TOKEN": "rw-token",
+		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+	})
+	st2, _ := store.OpenMemory()
+	defer st2.Close()
+	_, _ = ingest.IngestRawJobs(st2, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/jobs/1", Title: "Senior Engineer", Company: "Acme"},
+		{Source: "manual", URL: "https://globex.com/jobs/2", Title: "Staff Engineer", Company: "Globex"},
+		{Source: "manual", URL: "https://initech.com/jobs/3", Title: "Backend Engineer", Company: "Initech"},
+	})
+	for _, id := range []int64{1, 2, 3} {
+		_ = st2.SetStatus(id, model.StatusApplied, "cli", "")
+	}
+
+	jRes, err := Scan(context.Background(), st2, ScanOptions{
+		InboxConfig: config.InboxConfig{
+			Mailboxes:      []string{"INBOX", "Archive"},
+			ArchiveHandled: true,
+			ArchiveMailbox: "Archive",
+		},
+		SinceDays: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jRes.Archived != 2 {
+		t.Fatalf("expected 2 JMAP emails archived (M1, M3), got %d", jRes.Archived)
+	}
+	if len(setCalls) != 1 {
+		t.Fatalf("expected exactly 1 Email/set call, got %d", len(setCalls))
+	}
+	upd, _ := setCalls[0]["update"].(map[string]any)
+	var archivedIDs []string
+	for k := range upd {
+		archivedIDs = append(archivedIDs, k)
+	}
+	sort.Strings(archivedIDs)
+	if !reflect.DeepEqual(archivedIDs, []string{"M1", "M3"}) {
+		t.Fatalf("expected only M1 and M3 archived via JMAP Email/set, got %v", archivedIDs)
 	}
 }

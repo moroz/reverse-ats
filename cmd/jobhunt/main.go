@@ -54,8 +54,8 @@ CRM & Web UI
   stats [--json]
 
 Inbox
-  inbox [--since DAYS] [--dry-run] [--llm-verify] [--json]
-                                    privacy-gated, read-only JMAP/IMAP scan for rejections and interview invites
+  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--dry-run] [--llm-verify] [--json]
+                                    privacy-gated JMAP/IMAP scan for rejections, confirmations, and interview invites
 
 Other
   version                           print version
@@ -178,7 +178,7 @@ func cmdInit() error {
 			return err
 		}
 		tmpl := `# jobhunt secrets: keep OUT of your repo and out of reach of agents
-# Option A — Fastmail JMAP (recommended: Read-only Mail API token):
+# Option A — Fastmail JMAP (Read-only Mail token, or Read+Write if archiveHandled is enabled):
 # FASTMAIL_API_TOKEN=fmu1-...
 # Option B — IMAP (Fastmail: imap.fastmail.com, Gmail: imap.gmail.com):
 # IMAP_HOST=imap.fastmail.com
@@ -636,7 +636,10 @@ func cmdStats(st *store.Store, args []string) error {
 func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
 	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
 	since := fs.Int("since", 60, "lookback days")
-	dryRun := fs.Bool("dry-run", false, "do not mutate DB")
+	dryRun := fs.Bool("dry-run", false, "do not mutate DB or archive mail")
+	archiveFlag := fs.Bool("archive", false, "archive matched confirmations and rejections out of INBOX")
+	noArchiveFlag := fs.Bool("no-archive", false, "disable archiving (strictly read-only)")
+	archiveMailbox := fs.String("archive-mailbox", "", "destination mailbox for archived mail (default: Archive)")
 	llmVerify := fs.Bool("llm-verify", false, "verify ambiguous matched emails with LLM")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlexibleFlags(fs, args); err != nil {
@@ -645,6 +648,15 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	cfg, err := config.LoadInbox(paths)
 	if err != nil {
 		return err
+	}
+	if *archiveFlag {
+		cfg.ArchiveHandled = true
+	}
+	if *noArchiveFlag {
+		cfg.ArchiveHandled = false
+	}
+	if *archiveMailbox != "" {
+		cfg.ArchiveMailbox = *archiveMailbox
 	}
 	var llmCfg *config.LLMConfig
 	if *llmVerify {
@@ -673,16 +685,24 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	}
 	dryNote := ""
 	if *dryRun {
-		dryNote = " (dry run: DB unchanged)"
+		dryNote = " (dry run: DB and mailbox unchanged)"
 	}
-	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s\n",
-		res.Scanned, hdrs, res.Provider, res.Related, dryNote)
+	archNote := ""
+	if res.Archived > 0 {
+		archNote = fmt.Sprintf(", %d archived", res.Archived)
+	}
+	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s\n",
+		res.Scanned, hdrs, res.Provider, res.Related, archNote, dryNote)
 	for _, m := range res.Matches {
 		d := m.ReceivedAt
 		if len(d) >= 10 {
 			d = d[:10]
 		}
-		fmt.Printf("  #%d %s — %s: %s (%s) %s  %q\n", m.JobID, m.Company, m.Title, m.Label, m.Confidence, d, m.Evidence)
+		tag := ""
+		if m.Archived {
+			tag = " [archived]"
+		}
+		fmt.Printf("  #%d %s — %s: %s (%s) %s%s  %q\n", m.JobID, m.Company, m.Title, m.Label, m.Confidence, d, tag, m.Evidence)
 	}
 	return nil
 }

@@ -128,6 +128,8 @@ type InboxConfig struct {
 	Mailboxes        []string          `json:"mailboxes,omitempty"`
 	JMAPSessionURL   string            `json:"jmapSessionUrl,omitempty"`
 	AutoInterviewing bool              `json:"autoInterviewing,omitempty"`
+	ArchiveHandled   bool              `json:"archiveHandled,omitempty"`
+	ArchiveMailbox   string            `json:"archiveMailbox,omitempty"`
 }
 
 var trailingCommaRE = regexp.MustCompile(`,(\s*[}\]])`)
