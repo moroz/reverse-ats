@@ -195,7 +195,12 @@ func Open(opts OpenOptions) (*Store, error) {
 				return nil, fmt.Errorf("open turso: %w", err)
 			}
 			db.SetMaxOpenConns(4)
-			return &Store{DB: db, Backend: BackendTurso}, nil
+			st := &Store{DB: db, Backend: BackendTurso}
+			if err := st.EnsureSchema(); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("turso schema: %w", err)
+			}
+			return st, nil
 		}
 	}
 

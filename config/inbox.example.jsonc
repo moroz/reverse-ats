@@ -10,6 +10,11 @@
   // Can also be set via INBOX_ALIAS_DOMAIN in ~/.config/jobhunt/secrets.env.
   // "aliasDomain": "example.dev",
 
+  // Standard email address(es) used with +company subaddressing (e.g. Gmail/Fastmail):
+  // "alice@gmail.com" matches To / Delivered-To / X-Delivered-To: alice+acme@gmail.com.
+  // Can also be set via INBOX_PLUS_ADDRESS in ~/.config/jobhunt/secrets.env.
+  // "plusAddress": "alice@gmail.com",
+
   // Optional explicit alias local-part -> company name overrides for non-obvious slugs:
   // "aliases": {
   //   "acme-eng": "Acme"

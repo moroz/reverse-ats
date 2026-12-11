@@ -28,7 +28,7 @@ func setCleanInboxEnv(t *testing.T, vars map[string]string) {
 	keys := []string{
 		"IMAP_HOST", "IMAP_PORT", "IMAP_TLS", "IMAP_USER", "IMAP_PASSWORD", "IMAP_MAILBOXES",
 		"FASTMAIL_API_TOKEN", "JMAP_TOKEN", "JMAP_SESSION_URL", "JMAP_MAILBOXES",
-		"INBOX_PROVIDER", "INBOX_ALIAS_DOMAIN", "JOBHUNT_SECRETS",
+		"INBOX_PROVIDER", "INBOX_ALIAS_DOMAIN", "INBOX_PLUS_ADDRESS", "JOBHUNT_SECRETS",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -202,6 +202,37 @@ func TestAliasGate(t *testing.T) {
 	}
 	if hit := Stage1(ParseAddress("Bank <alerts@bank.nl>"), jobs, &Stage1Options{Recipients: ParseAddresses("bank@example.dev"), AliasDomains: []string{"example.dev"}}); hit != nil {
 		t.Fatalf("unrelated alias must never match, got %+v", hit)
+	}
+
+	// Gmail +company subaddressing (with dot-insensitivity & googlemail.com equivalence).
+	gHit := Stage1(
+		ParseAddress("Ashby Recruiting <no-reply@ashbyhq.com>"),
+		jobs,
+		&Stage1Options{
+			Recipients:    ParseAddresses("a.lice+clickhouse@googlemail.com"),
+			PlusAddresses: []string{"alice@gmail.com"},
+		},
+	)
+	if gHit == nil || gHit.Kind != "alias" || !reflect.DeepEqual(gHit.JobIDs, []int64{1}) {
+		t.Fatalf("expected Gmail +clickhouse alias match to ClickHouse, got %+v", gHit)
+	}
+	gTogether := Stage1(
+		ParseAddress("Greenhouse <no-reply@greenhouse.io>"),
+		jobs,
+		&Stage1Options{
+			Recipients:    ParseAddresses("alice+together-ai@gmail.com"),
+			PlusAddresses: []string{"alice@gmail.com"},
+		},
+	)
+	if gTogether == nil || gTogether.Kind != "alias" || !reflect.DeepEqual(gTogether.JobIDs, []int64{3}) {
+		t.Fatalf("expected Gmail +together-ai alias match to Together AI, got %+v", gTogether)
+	}
+	// Plain alice@gmail.com or unrelated +tag must never match as alias.
+	if hit := Stage1(ParseAddress("Bank <alerts@bank.nl>"), jobs, &Stage1Options{
+		Recipients:    ParseAddresses("alice@gmail.com, alice+bank@gmail.com"),
+		PlusAddresses: []string{"alice@gmail.com"},
+	}); hit != nil {
+		t.Fatalf("plain or unrelated +tag must never match, got %+v", hit)
 	}
 }
 

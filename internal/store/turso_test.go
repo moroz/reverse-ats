@@ -99,13 +99,16 @@ func TestTursoHranaHTTPDriver(t *testing.T) {
 	}
 
 	// Verify transaction sends BEGIN IMMEDIATE -> statement -> COMMIT.
+	mu.Lock()
+	executed = nil
+	mu.Unlock()
 	if err := st.WithTx(func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT INTO events (job_id, at, kind, actor, detail) VALUES (?, ?, ?, ?, ?)", 1, "2026-12-11T00:00:00Z", "note", "you", "hello")
 		return err
 	}); err != nil {
 		t.Fatalf("WithTx: %v", err)
 	}
-	if len(executed) < 4 || executed[1] != "BEGIN IMMEDIATE" || executed[len(executed)-1] != "COMMIT" {
+	if len(executed) < 3 || executed[0] != "BEGIN IMMEDIATE" || executed[len(executed)-1] != "COMMIT" {
 		t.Fatalf("unexpected executed SQL sequence: %v", executed)
 	}
 }

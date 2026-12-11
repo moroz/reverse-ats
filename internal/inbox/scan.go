@@ -141,6 +141,18 @@ func resolveAliasDomains(opts ScanOptions, secrets map[string]string) []string {
 	return NormalizeAliasDomains(all)
 }
 
+func resolvePlusAddresses(opts ScanOptions, secrets map[string]string) []string {
+	var all []string
+	if opts.PlusAddress != "" {
+		all = append(all, opts.PlusAddress)
+	}
+	all = append(all, opts.PlusAddresses...)
+	if envRaw := config.Secret("INBOX_PLUS_ADDRESS", secrets); envRaw != "" {
+		all = append(all, strings.Split(envRaw, ",")...)
+	}
+	return NormalizePlusAddresses(all)
+}
+
 func resolveMailboxes(opts ScanOptions, provider string, secrets map[string]string) []string {
 	if len(opts.Mailboxes) > 0 {
 		return opts.Mailboxes
@@ -271,6 +283,7 @@ func scanMailboxView(
 	jobs []AppliedJob,
 	since time.Time,
 	aliasDomains []string,
+	plusAddresses []string,
 	opts ScanOptions,
 	matches *[]Match,
 ) (scanned int, related int, archivedCount int, actionableCount int, err error) {
@@ -283,7 +296,7 @@ func scanMailboxView(
 		return 0, 0, 0, 0, nil
 	}
 
-	includeRecipients := len(aliasDomains) > 0
+	includeRecipients := len(aliasDomains) > 0 || len(plusAddresses) > 0
 	// Stage 1: routing headers only.
 	routing, err := view.FetchRouting(ctx, ids, includeRecipients)
 	if err != nil {
@@ -299,9 +312,10 @@ func scanMailboxView(
 		var s1Opts *Stage1Options
 		if includeRecipients {
 			s1Opts = &Stage1Options{
-				Recipients:   m.Recipients,
-				AliasDomains: aliasDomains,
-				Aliases:      opts.Aliases,
+				Recipients:    m.Recipients,
+				AliasDomains:  aliasDomains,
+				PlusAddresses: plusAddresses,
+				Aliases:       opts.Aliases,
 			}
 		}
 		if hit := Stage1(m.From, jobs, s1Opts); hit != nil {
@@ -645,7 +659,8 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 		return ScanResult{}, err
 	}
 	aliasDomains := resolveAliasDomains(opts, secrets)
-	aliasMatching := len(aliasDomains) > 0
+	plusAddresses := resolvePlusAddresses(opts, secrets)
+	aliasMatching := len(aliasDomains) > 0 || len(plusAddresses) > 0
 	archiveMailbox := strings.TrimSpace(opts.ArchiveMailbox)
 	if archiveMailbox == "" {
 		archiveMailbox = strings.TrimSpace(config.Secret("INBOX_ARCHIVE_MAILBOX", secrets))
@@ -703,7 +718,7 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			includeIDs: inc, excludeIDs: exc,
 			inboxID: inboxID, archiveID: archiveID,
 		}
-		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
+		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, &res.Matches)
 		res.Scanned = scanned
 		res.Related = related
 		res.Archived = archived
@@ -726,7 +741,7 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			archiveEnabled: opts.ArchiveHandled && !opts.DryRun,
 			archiveMailbox: archiveMailbox,
 		}
-		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, opts, &res.Matches)
+		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, &res.Matches)
 		res.Scanned += scanned
 		res.Related += related
 		res.Archived += archived

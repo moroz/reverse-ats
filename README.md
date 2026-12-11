@@ -76,7 +76,7 @@ jobhunt crm                             # http://127.0.0.1:4321
 
 ### Privacy-gated Inbox Scan
 - `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--dry-run] [--llm-verify] [--json]`
-  - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` is configured). Unrelated emails never have their subject or body fetched, logged, or stored.
+  - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` like `company@example.dev` or `plusAddress` like `alice+company@gmail.com` is configured). Unrelated emails never have their subject or body fetched, logged, or stored.
   - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only.
   - Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
   - **Archiving handled outcomes (`archiveHandled: true` in `config/inbox.jsonc` or `--archive`):** moves high-confidence application confirmations (`received`) and rejections (`rejected`) out of `INBOX` into `Archive` (via JMAP `Email/set` patch or IMAP `UID MOVE` / `COPY+EXPUNGE`), without ever deleting mail, marking mail read, or touching interview invites (`next_step`) or unrelated messages. Pass `--no-archive` (or set `"archiveHandled": false`) for strictly read-only mode (`EXAMINE` / no `Email/set`).

@@ -38,9 +38,10 @@ type Stage1Hit struct {
 }
 
 type Stage1Options struct {
-	Recipients   []Address
-	AliasDomains []string
-	Aliases      map[string]string
+	Recipients    []Address
+	AliasDomains  []string
+	PlusAddresses []string
+	Aliases       map[string]string
 }
 
 var (
@@ -129,8 +130,102 @@ func ExtractAliasLocalParts(recipients []Address, aliasDomains []string) []strin
 	return locals
 }
 
-func MatchAlias(recipients []Address, jobs []AppliedJob, aliasDomains []string, aliases map[string]string) []AppliedJob {
+type plusBase struct {
+	local   string
+	domain  string
+	isGmail bool
+}
+
+func normalizeGmailDomain(d string) (string, bool) {
+	d = strings.ToLower(strings.TrimSpace(d))
+	if d == "gmail.com" || d == "googlemail.com" {
+		return "gmail.com", true
+	}
+	return d, false
+}
+
+func normalizePlusBases(addrs []string) []plusBase {
+	seen := make(map[string]struct{})
+	var out []plusBase
+	for _, raw := range addrs {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		at := strings.LastIndexByte(s, '@')
+		if at <= 0 || at+1 >= len(s) {
+			continue
+		}
+		local := strings.SplitN(s[:at], "+", 2)[0]
+		dom, isGmail := normalizeGmailDomain(s[at+1:])
+		if isGmail {
+			local = strings.ReplaceAll(local, ".", "")
+		}
+		if local == "" || dom == "" {
+			continue
+		}
+		key := local + "@" + dom
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			out = append(out, plusBase{local: local, domain: dom, isGmail: isGmail})
+		}
+	}
+	return out
+}
+
+func NormalizePlusAddresses(addrs []string) []string {
+	bases := normalizePlusBases(addrs)
+	out := make([]string, len(bases))
+	for i, b := range bases {
+		out[i] = b.local + "@" + b.domain
+	}
+	return out
+}
+
+// ExtractPlusTags extracts the +tag suffix from recipients matching any configured base address
+// (e.g. alice+clickhouse@gmail.com or a.lice+clickhouse@googlemail.com -> "clickhouse").
+func ExtractPlusTags(recipients []Address, plusAddresses []string) []string {
+	bases := normalizePlusBases(plusAddresses)
+	if len(bases) == 0 || len(recipients) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var tags []string
+	for _, r := range recipients {
+		addr := strings.ToLower(strings.TrimSpace(r.Address))
+		at := strings.LastIndexByte(addr, '@')
+		if at <= 0 || at+1 >= len(addr) {
+			continue
+		}
+		localPart := addr[:at]
+		plusIdx := strings.IndexByte(localPart, '+')
+		if plusIdx <= 0 || plusIdx+1 >= len(localPart) {
+			continue
+		}
+		recBase := localPart[:plusIdx]
+		tag := strings.TrimSpace(localPart[plusIdx+1:])
+		recDom, isGmail := normalizeGmailDomain(addr[at+1:])
+		if isGmail {
+			recBase = strings.ReplaceAll(recBase, ".", "")
+		}
+		if tag == "" {
+			continue
+		}
+		for _, b := range bases {
+			if b.domain == recDom && b.local == recBase {
+				if _, ok := seen[tag]; !ok {
+					seen[tag] = struct{}{}
+					tags = append(tags, tag)
+				}
+				break
+			}
+		}
+	}
+	return tags
+}
+
+func MatchAlias(recipients []Address, jobs []AppliedJob, aliasDomains []string, aliases map[string]string, plusAddresses ...[]string) []AppliedJob {
 	locals := ExtractAliasLocalParts(recipients, aliasDomains)
+	if len(plusAddresses) > 0 && len(plusAddresses[0]) > 0 {
+		locals = append(locals, ExtractPlusTags(recipients, plusAddresses[0])...)
+	}
 	if len(locals) == 0 {
 		return nil
 	}
@@ -199,8 +294,8 @@ func MentionsCompany(text string, job AppliedJob) bool {
 }
 
 func Stage1(from Address, jobs []AppliedJob, opts *Stage1Options) *Stage1Hit {
-	if opts != nil && len(opts.Recipients) > 0 && len(opts.AliasDomains) > 0 {
-		byAlias := MatchAlias(opts.Recipients, jobs, opts.AliasDomains, opts.Aliases)
+	if opts != nil && len(opts.Recipients) > 0 && (len(opts.AliasDomains) > 0 || len(opts.PlusAddresses) > 0) {
+		byAlias := MatchAlias(opts.Recipients, jobs, opts.AliasDomains, opts.Aliases, opts.PlusAddresses)
 		if len(byAlias) > 0 {
 			ids := make([]int64, len(byAlias))
 			for i, j := range byAlias {

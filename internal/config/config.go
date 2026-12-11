@@ -124,6 +124,8 @@ type InboxConfig struct {
 	Provider         string            `json:"provider,omitempty"` // auto | jmap | imap
 	AliasDomain      string            `json:"aliasDomain,omitempty"`
 	AliasDomains     []string          `json:"aliasDomains,omitempty"`
+	PlusAddress      string            `json:"plusAddress,omitempty"`
+	PlusAddresses    []string          `json:"plusAddresses,omitempty"`
 	Aliases          map[string]string `json:"aliases,omitempty"`
 	Mailboxes        []string          `json:"mailboxes,omitempty"`
 	JMAPSessionURL   string            `json:"jmapSessionUrl,omitempty"`
