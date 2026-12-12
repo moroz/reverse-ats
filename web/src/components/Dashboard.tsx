@@ -5,10 +5,13 @@ import {
   Clock,
   ExternalLink,
   Inbox,
+  Lock,
   MailCheck,
+  MailOpen,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Wand2,
   X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -18,59 +21,45 @@ import { api } from "@/lib/api";
 import { Link, useRouter } from "@/lib/router";
 import type { InboxDashboardResponse, InboxItemView, JobListView, Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { EmailViewerDialog, InboxLabelBadge } from "./EmailViewerDialog";
 import { CompanyFlags, SalaryBadge, ScoreBadge, StatusBadge } from "./job-badges";
 import { useToast } from "./Toast";
-
-function InboxLabelBadge({ label, confidence }: { label: InboxItemView["label"]; confidence: InboxItemView["confidence"] }) {
-  const cfg =
-    label === "next_step"
-      ? {
-          text: "Interview / Next step",
-          cls: "border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300",
-        }
-      : label === "rejected"
-        ? {
-            text: confidence === "low" ? "Possible rejection" : "Rejected",
-            cls:
-              confidence === "low"
-                ? "border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300"
-                : "border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300",
-          }
-        : label === "received"
-          ? {
-              text: "Confirmation",
-              cls: "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300",
-            }
-          : {
-              text: "Needs review",
-              cls: "border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300",
-            };
-  return (
-    <Badge variant="outline" className={cn("rounded-md px-2 font-semibold", cfg.cls)}>
-      {cfg.text}
-    </Badge>
-  );
-}
 
 export function Dashboard({ data }: { data: InboxDashboardResponse }) {
   const { refresh } = useRouter();
   const toast = useToast();
   const [scanning, setScanning] = useState(false);
+  const [reclassifying, setReclassifying] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [showHandled, setShowHandled] = useState(true);
+  const [viewingItem, setViewingItem] = useState<InboxItemView | null>(null);
 
   async function runScan() {
     setScanning(true);
     try {
       const res = await api.scanInbox();
+      const bf = res.backfilled > 0 ? `, ${res.backfilled} backfilled` : "";
       toast(
-        `Scanned ${res.scanned} headers (${res.provider}): ${res.actionable} actionable, ${res.archived} archived`,
+        `Scanned ${res.scanned} headers (${res.provider}): ${res.actionable} actionable, ${res.archived} archived${bf}`,
       );
       refresh();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), "error");
     } finally {
       setScanning(false);
+    }
+  }
+
+  async function runReclassify() {
+    setReclassifying(true);
+    try {
+      const res = await api.reclassifyInbox();
+      toast(`Reclassified ${res.checked} stored email(s): ${res.updated} updated`);
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setReclassifying(false);
     }
   }
 
@@ -122,6 +111,12 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
             </p>
           </div>
           <div className="flex items-center gap-2">
+            {data.mailEncryptionEnabled && (
+              <Button type="button" variant="outline" onClick={runReclassify} disabled={reclassifying || scanning}>
+                <Wand2 className={cn("size-3.5", reclassifying && "animate-pulse")} aria-hidden />
+                {reclassifying ? "Reclassifying…" : "Reclassify"}
+              </Button>
+            )}
             <Button type="button" onClick={runScan} disabled={scanning}>
               <RefreshCw className={cn("size-3.5", scanning && "animate-spin")} aria-hidden />
               {scanning ? "Scanning inbox…" : "Scan inbox"}
@@ -179,7 +174,16 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
                 {data.actionable.length}
               </Badge>
             </div>
-            <span className="text-xs text-muted-foreground">Only privacy-safe evidence snippets are stored</span>
+            <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              {data.mailEncryptionEnabled ? (
+                <>
+                  <Lock className="size-3 text-emerald-600 dark:text-emerald-400" aria-hidden />
+                  Encrypted at rest (BLAKE3 + ChaCha20)
+                </>
+              ) : (
+                "Set JOBHUNT_SECRET_KEY_BASE to store & read emails here"
+              )}
+            </span>
           </CardHeader>
           <CardContent className="p-0">
             {data.actionable.length > 0 ? (
@@ -211,6 +215,17 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
                         </p>
                       </div>
                       <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {item.hasEmail && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => setViewingItem(item)}
+                          >
+                            <MailOpen className="size-3.5" aria-hidden />
+                            Read email
+                          </Button>
+                        )}
                         {item.label === "next_step" && item.jobStatus !== "interviewing" && (
                           <Button
                             type="button"
@@ -420,6 +435,17 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
                           )}
                         </div>
                         <div className="flex shrink-0 items-center gap-2">
+                          {item.hasEmail && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => setViewingItem(item)}
+                            >
+                              <MailOpen className="size-3.5" aria-hidden />
+                              Read
+                            </Button>
+                          )}
                           <span className="num text-xs text-muted-foreground" title={item.receivedAt}>
                             {item.receivedRel}
                           </span>
@@ -446,6 +472,7 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
           )}
         </Card>
       </div>
+      <EmailViewerDialog item={viewingItem} onClose={() => setViewingItem(null)} onResolve={resolveItem} />
     </main>
   );
 }

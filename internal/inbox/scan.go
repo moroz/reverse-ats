@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
 	"github.com/moroz/reverse-ats/internal/store"
@@ -32,23 +33,33 @@ type Match struct {
 	Applied    bool   `json:"applied"`
 	Archived   bool   `json:"archived"`
 	Actionable bool   `json:"actionable"`
+	Stored     bool   `json:"stored"`
 }
 
 type ScanOptions struct {
 	config.InboxConfig
 	SinceDays int
 	DryRun    bool
+	Backfill  bool
 	LLM       *config.LLMConfig
+	Cipher    *mailcrypto.Cipher
 }
 
 type ScanResult struct {
 	Scanned       int     `json:"scanned"`
 	Related       int     `json:"related"`
+	Backfilled    int     `json:"backfilled"`
 	Archived      int     `json:"archived"`
 	Actionable    int     `json:"actionable"`
+	StoredEmails  bool    `json:"storedEmails"`
 	Matches       []Match `json:"matches"`
 	Provider      string  `json:"provider"` // "imap" | "jmap"
 	AliasMatching bool    `json:"aliasMatching"`
+}
+
+type ReclassifyResult struct {
+	Checked int `json:"checked"`
+	Updated int `json:"updated"`
 }
 
 type stage1Msg struct {
@@ -70,7 +81,7 @@ type mailboxView interface {
 	ListIDs(ctx context.Context, since time.Time) ([]string, error)
 	FetchRouting(ctx context.Context, ids []string, includeRecipients bool) ([]stage1Msg, error)
 	FetchMetadata(ctx context.Context, ids []string) ([]stage2Msg, error)
-	FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]string, error)
+	FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]EmailBody, error)
 	CanArchive(msg stage2Msg) bool
 	Archive(ctx context.Context, ids []string) ([]string, error)
 }
@@ -178,6 +189,23 @@ func resolveMailboxes(opts ScanOptions, provider string, secrets map[string]stri
 	return out
 }
 
+func resolveCipher(opts ScanOptions, secrets map[string]string) (*mailcrypto.Cipher, error) {
+	if opts.StoreEmails != nil && !*opts.StoreEmails {
+		return nil, nil
+	}
+	if opts.Cipher != nil {
+		return opts.Cipher, nil
+	}
+	c, err := mailcrypto.FromSecrets(secrets)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil && opts.StoreEmails != nil && *opts.StoreEmails {
+		return nil, mailcrypto.ErrNoKey
+	}
+	return c, nil
+}
+
 type resolvedProvider struct {
 	provider  string // "jmap" | "imap"
 	jmapToken string
@@ -276,6 +304,24 @@ func isActionable(c Classification) bool {
 	return !shouldArchive(c)
 }
 
+func recipientStrings(addrs []Address) []string {
+	if len(addrs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(addrs))
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a.Address == "" {
+			continue
+		}
+		if _, ok := seen[a.Address]; !ok {
+			seen[a.Address] = struct{}{}
+			out = append(out, a.Address)
+		}
+	}
+	return out
+}
+
 func scanMailboxView(
 	ctx context.Context,
 	st *store.Store,
@@ -285,26 +331,28 @@ func scanMailboxView(
 	aliasDomains []string,
 	plusAddresses []string,
 	opts ScanOptions,
+	cipher *mailcrypto.Cipher,
 	matches *[]Match,
-) (scanned int, related int, archivedCount int, actionableCount int, err error) {
+) (scanned int, related int, backfilled int, archivedCount int, actionableCount int, err error) {
 	ids, err := view.ListIDs(ctx, since)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, 0, 0, err
 	}
 	scanned = len(ids)
 	if scanned == 0 {
-		return 0, 0, 0, 0, nil
+		return 0, 0, 0, 0, 0, nil
 	}
 
 	includeRecipients := len(aliasDomains) > 0 || len(plusAddresses) > 0
 	// Stage 1: routing headers only.
 	routing, err := view.FetchRouting(ctx, ids, includeRecipients)
 	if err != nil {
-		return scanned, 0, 0, 0, err
+		return scanned, 0, 0, 0, 0, err
 	}
 	type s1Entry struct {
-		hit      *Stage1Hit
-		fromName string
+		hit        *Stage1Hit
+		from       Address
+		recipients []Address
 	}
 	s1Hits := make(map[string]s1Entry)
 	var s1IDs []string
@@ -319,22 +367,24 @@ func scanMailboxView(
 			}
 		}
 		if hit := Stage1(m.From, jobs, s1Opts); hit != nil {
-			s1Hits[m.ID] = s1Entry{hit: hit, fromName: m.From.Name}
+			s1Hits[m.ID] = s1Entry{hit: hit, from: m.From, recipients: m.Recipients}
 			s1IDs = append(s1IDs, m.ID)
 		}
 	}
 	if len(s1IDs) == 0 {
-		return scanned, 0, 0, 0, nil
+		return scanned, 0, 0, 0, 0, nil
 	}
 
 	// Stage 2: Subject, Date, Message-ID for Stage-1 hits only.
 	meta, err := view.FetchMetadata(ctx, s1IDs)
 	if err != nil {
-		return scanned, 0, 0, 0, err
+		return scanned, 0, 0, 0, 0, err
 	}
 	type bodyCandidate struct {
-		msg  stage2Msg
-		hash string
+		msg        stage2Msg
+		hash       string
+		isBackfill bool
+		itemID     int64
 	}
 	var needBody []bodyCandidate
 	var needBodyIDs []string
@@ -349,6 +399,20 @@ func scanMailboxView(
 
 		var seen int
 		if err := st.DB.QueryRow("SELECT 1 FROM inbox_seen WHERE message_hash = ?", hash).Scan(&seen); err == nil {
+			// Already seen: optionally backfill missing encrypted_email / matched_via if cipher is enabled.
+			if cipher != nil && !opts.DryRun {
+				var itemID int64
+				var hasBlob int
+				var matchedVia string
+				err := st.DB.QueryRow(
+					"SELECT id, CASE WHEN encrypted_email IS NOT NULL THEN 1 ELSE 0 END, COALESCE(matched_via, '') FROM inbox_items WHERE message_hash = ?",
+					hash,
+				).Scan(&itemID, &hasBlob, &matchedVia)
+				if err == nil && (hasBlob == 0 || matchedVia == "" || opts.Backfill) {
+					needBody = append(needBody, bodyCandidate{msg: m, hash: hash, isBackfill: true, itemID: itemID})
+					needBodyIDs = append(needBodyIDs, m.ID)
+				}
+			}
 			continue
 		}
 		entry := s1Hits[m.ID]
@@ -359,13 +423,13 @@ func scanMailboxView(
 		needBodyIDs = append(needBodyIDs, m.ID)
 	}
 	if len(needBody) == 0 {
-		return scanned, 0, 0, 0, nil
+		return scanned, 0, 0, 0, 0, nil
 	}
 
 	// Stage 3: bodies (first 150 KB) of plausible application mail, classified locally.
 	bodies, err := view.FetchBodies(ctx, needBodyIDs, 150000)
 	if err != nil {
-		return scanned, 0, 0, 0, err
+		return scanned, 0, 0, 0, 0, err
 	}
 	var toArchiveIDs []string
 	archiveMatchIdx := make(map[string]int)
@@ -373,16 +437,52 @@ func scanMailboxView(
 
 	for _, n := range needBody {
 		m := n.msg
-		body := bodies[m.ID]
+		bodyObj := bodies[m.ID]
+		body := bodyObj.Text
 		entry := s1Hits[m.ID]
-		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.fromName, body)
+
+		sealBlob := func(receivedAt string) ([]byte, error) {
+			if cipher == nil {
+				return nil, nil
+			}
+			return cipher.SealEmail(n.hash, mailcrypto.StoredEmail{
+				From:      entry.from.Address,
+				FromName:  entry.from.Name,
+				To:        recipientStrings(entry.recipients),
+				Subject:   m.Subject,
+				Date:      receivedAt,
+				MessageID: strings.TrimSpace(m.MessageID),
+				TextBody:  bodyObj.Text,
+				HTMLBody:  bodyObj.HTML,
+			})
+		}
+
+		if n.isBackfill {
+			receivedAt := parseEmailDate(m.Date)
+			encBlob, sealErr := sealBlob(receivedAt)
+			if sealErr != nil {
+				return scanned, related, backfilled, archivedCount, actionableCount, sealErr
+			}
+			if _, err := st.DB.Exec(
+				"UPDATE inbox_items SET encrypted_email = ?, matched_via = ? WHERE id = ?",
+				encBlob, entry.hit.Kind, n.itemID,
+			); err != nil {
+				return scanned, related, backfilled, archivedCount, actionableCount, err
+			}
+			backfilled++
+			continue
+		}
+
+		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.from.Name, body)
 		if len(matchedJobs) == 0 {
 			continue
 		}
 		job := matchedJobs[0]
 		related++
 		c := Classify(m.Subject, body)
-		if opts.LLM != nil && c.Confidence == "low" {
+		// LLM verification is strictly limited to emails arriving at job-specific alias addresses,
+		// and covers all actionable items (including high-confidence next_step) to eliminate false positives.
+		if opts.LLM != nil && entry.hit.Kind == "alias" && isActionable(c) {
 			if verified, vErr := llmVerify(ctx, *opts.LLM, job.Company, m.Subject, body); vErr == nil && verified != nil {
 				c = *verified
 			} else if vErr != nil {
@@ -395,6 +495,15 @@ func scanMailboxView(
 		if actionable {
 			actionableCount++
 		}
+		var encBlob []byte
+		if willApply && cipher != nil {
+			var sealErr error
+			encBlob, sealErr = sealBlob(receivedAt)
+			if sealErr != nil {
+				return scanned, related, backfilled, archivedCount, actionableCount, sealErr
+			}
+		}
+
 		matchIdx := len(*matches)
 		*matches = append(*matches, Match{
 			JobID:      job.ID,
@@ -406,6 +515,7 @@ func scanMailboxView(
 			ReceivedAt: receivedAt,
 			Applied:    willApply,
 			Actionable: actionable,
+			Stored:     len(encBlob) > 0,
 		})
 		if willApply {
 			now := store.NowISO()
@@ -414,6 +524,10 @@ func scanMailboxView(
 			if actionable {
 				actionState = "open"
 				resolvedAt = nil
+			}
+			var blobArg any
+			if len(encBlob) > 0 {
+				blobArg = encBlob
 			}
 			if err := st.WithTx(func(tx *sql.Tx) error {
 				if _, err := tx.Exec(
@@ -424,16 +538,16 @@ func scanMailboxView(
 				}
 				if _, err := tx.Exec(
 					`INSERT OR IGNORE INTO inbox_items
-					 (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at, resolved_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
-					n.hash, job.ID, job.Company, job.Title, string(c.Label), c.Confidence, c.Evidence, receivedAt, actionState, now, resolvedAt,
+					 (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at, resolved_at, encrypted_email, matched_via)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+					n.hash, job.ID, job.Company, job.Title, string(c.Label), c.Confidence, c.Evidence, receivedAt, actionState, now, resolvedAt, blobArg, entry.hit.Kind,
 				); err != nil {
 					return err
 				}
 				detail := fmt.Sprintf(`%s (%s) %s: "%s"`, c.Label, c.Confidence, receivedAt[:10], c.Evidence)
 				return store.AddEventTx(tx, job.ID, "inbox", "inbox", detail)
 			}); err != nil {
-				return scanned, related, archivedCount, actionableCount, err
+				return scanned, related, backfilled, archivedCount, actionableCount, err
 			}
 			if c.Label == LabelRejected && c.Confidence == "high" {
 				_ = st.SetStatus(job.ID, model.StatusRejected, "inbox", "email "+receivedAt[:10])
@@ -468,7 +582,42 @@ func scanMailboxView(
 			})
 		}
 	}
-	return scanned, related, archivedCount, actionableCount, nil
+	return scanned, related, backfilled, archivedCount, actionableCount, nil
+}
+
+// ReclassifyStored decrypts stored emails locally and re-runs Classify() to update
+// false-positive labels and open/done action states without contacting the mail server.
+func ReclassifyStored(st *store.Store, cipher *mailcrypto.Cipher, dryRun bool) (ReclassifyResult, error) {
+	if cipher == nil {
+		return ReclassifyResult{}, mailcrypto.ErrNoKey
+	}
+	recs, err := st.ListInboxItemEmails(2000)
+	if err != nil {
+		return ReclassifyResult{}, err
+	}
+	var res ReclassifyResult
+	for _, rec := range recs {
+		email, err := cipher.OpenEmail(rec.Item.MessageHash, rec.EncryptedEmail)
+		if err != nil {
+			return res, fmt.Errorf("decrypt inbox item #%d: %w", rec.Item.ID, err)
+		}
+		res.Checked++
+		c := Classify(email.Subject, email.TextBody)
+		nextState := rec.Item.ActionState
+		if rec.Item.ActionState == "open" && !isActionable(c) {
+			nextState = "done"
+		}
+		if string(c.Label) == rec.Item.Label && c.Confidence == rec.Item.Confidence && c.Evidence == rec.Item.Evidence && nextState == rec.Item.ActionState {
+			continue
+		}
+		res.Updated++
+		if !dryRun {
+			if err := st.UpdateInboxItemClassification(rec.Item.ID, string(c.Label), c.Confidence, c.Evidence, nextState); err != nil {
+				return res, err
+			}
+		}
+	}
+	return res, nil
 }
 
 type imapMailboxView struct {
@@ -567,14 +716,14 @@ func (v *imapMailboxView) FetchMetadata(_ context.Context, ids []string) ([]stag
 	return out, nil
 }
 
-func (v *imapMailboxView) FetchBodies(_ context.Context, ids []string, maxBytes int) (map[string]string, error) {
+func (v *imapMailboxView) FetchBodies(_ context.Context, ids []string, maxBytes int) (map[string]EmailBody, error) {
 	rawMap, err := v.client.FetchSection(toInts(ids), "", maxBytes)
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]string, len(rawMap))
+	out := make(map[string]EmailBody, len(rawMap))
 	for uid, raw := range rawMap {
-		out[strconv.Itoa(uid)] = ExtractText(raw)
+		out[strconv.Itoa(uid)] = ExtractBody(raw)
 	}
 	return out, nil
 }
@@ -632,7 +781,7 @@ func (v *jmapMailboxView) FetchMetadata(ctx context.Context, ids []string) ([]st
 	return out, nil
 }
 
-func (v *jmapMailboxView) FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]string, error) {
+func (v *jmapMailboxView) FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]EmailBody, error) {
 	return v.client.FetchBodies(ctx, ids, maxBytes)
 }
 
@@ -658,6 +807,10 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 	if err != nil {
 		return ScanResult{}, err
 	}
+	cipher, err := resolveCipher(opts, secrets)
+	if err != nil {
+		return ScanResult{}, err
+	}
 	aliasDomains := resolveAliasDomains(opts, secrets)
 	plusAddresses := resolvePlusAddresses(opts, secrets)
 	aliasMatching := len(aliasDomains) > 0 || len(plusAddresses) > 0
@@ -680,6 +833,7 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 		Matches:       []Match{},
 		Provider:      resolved.provider,
 		AliasMatching: aliasMatching,
+		StoredEmails:  cipher != nil,
 	}
 	if len(jobs) == 0 {
 		slog.Info("no jobs with status applied or interviewing; nothing to match against", "hint", "jobhunt applied <id>")
@@ -718,9 +872,10 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			includeIDs: inc, excludeIDs: exc,
 			inboxID: inboxID, archiveID: archiveID,
 		}
-		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, &res.Matches)
+		scanned, related, backfilled, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
 		res.Scanned = scanned
 		res.Related = related
+		res.Backfilled = backfilled
 		res.Archived = archived
 		res.Actionable = actionable
 		return res, err
@@ -741,9 +896,10 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			archiveEnabled: opts.ArchiveHandled && !opts.DryRun,
 			archiveMailbox: archiveMailbox,
 		}
-		scanned, related, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, &res.Matches)
+		scanned, related, backfilled, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
 		res.Scanned += scanned
 		res.Related += related
+		res.Backfilled += backfilled
 		res.Archived += archived
 		res.Actionable += actionable
 		if err != nil {

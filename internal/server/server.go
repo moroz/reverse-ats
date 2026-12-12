@@ -22,6 +22,7 @@ import (
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
 	"github.com/moroz/reverse-ats/internal/store"
@@ -36,6 +37,7 @@ type Options struct {
 	StaticFS     fs.FS
 	TimeZone     *time.Location
 	Logger       *slog.Logger
+	MailCipher   *mailcrypto.Cipher
 }
 
 type Server struct {
@@ -45,6 +47,7 @@ type Server struct {
 	enforceHost  bool
 	loc          *time.Location
 	logger       *slog.Logger
+	mailCipher   *mailcrypto.Cipher
 	echo         *echo.Echo
 }
 
@@ -76,6 +79,7 @@ func New(st *store.Store, opts Options) *Server {
 		allowedHosts: make(map[string]bool),
 		loc:          loc,
 		logger:       logger,
+		mailCipher:   opts.MailCipher,
 		echo:         e,
 	}
 
@@ -249,8 +253,10 @@ func (s *Server) registerRoutes() {
 	api.GET("/shortlist.md", s.handleShortlistMD)
 	api.POST("/ingest", s.handleIngest)
 	api.GET("/inbox", s.handleInboxDashboard)
+	api.GET("/inbox/:id/email", s.handleGetInboxEmail)
 	api.PATCH("/inbox/:id", s.handleResolveInboxItem)
 	api.POST("/inbox/scan", s.handleInboxScan)
+	api.POST("/inbox/reclassify", s.handleInboxReclassify)
 
 	s.echo.RouteNotFound("/api/*", func(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusNotFound, "Not found")
@@ -332,6 +338,7 @@ type JobDetailView struct {
 	SalaryRaw   SalaryRaw           `json:"salaryRaw"`
 	Events      []EventView         `json:"events"`
 	Sightings   []SightingView      `json:"sightings"`
+	Emails      []InboxItemView     `json:"emails"`
 	Related     RelatedGroupView    `json:"related"`
 }
 
@@ -510,6 +517,10 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 	if d.TriagedAt != nil && *d.TriagedAt != "" {
 		triagedAt = s.formatDateTime(*d.TriagedAt)
 	}
+	jobEmails, err := s.store.ListJobInboxItems(d.ID)
+	if err != nil {
+		return nil, err
+	}
 	return &JobDetailView{
 		JobListView: baseSlice[0],
 		Description: d.Description,
@@ -519,6 +530,7 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 		SalaryRaw:   SalaryRaw{Min: d.SalaryMin, Max: d.SalaryMax, Currency: d.SalaryCurrency, Period: d.SalaryPeriod},
 		Events:      evViews,
 		Sightings:   sgViews,
+		Emails:      s.toInboxViews(jobEmails),
 		Related:     RelatedGroupView{Prior: mapRel(prior), Open: mapRel(open)},
 	}, nil
 }
@@ -965,7 +977,28 @@ type InboxItemView struct {
 	ReceivedAt  string `json:"receivedAt"`
 	ReceivedRel string `json:"receivedRel"`
 	Archived    bool   `json:"archived"`
+	HasEmail    bool   `json:"hasEmail"`
 	ActionState string `json:"actionState"`
+}
+
+type InboxEmailView struct {
+	ID         int64    `json:"id"`
+	JobID      int64    `json:"jobId"`
+	Company    string   `json:"company"`
+	Title      string   `json:"title"`
+	JobStatus  string   `json:"jobStatus"`
+	Label      string   `json:"label"`
+	Confidence string   `json:"confidence"`
+	Evidence   string   `json:"evidence"`
+	ReceivedAt string   `json:"receivedAt"`
+	Archived   bool     `json:"archived"`
+	From       string   `json:"from"`
+	FromName   string   `json:"fromName,omitempty"`
+	To         []string `json:"to,omitempty"`
+	Subject    string   `json:"subject"`
+	Date       string   `json:"date"`
+	TextBody   string   `json:"textBody"`
+	HTMLBody   string   `json:"htmlBody,omitempty"`
 }
 
 func (s *Server) toInboxViews(items []model.InboxItem) []InboxItemView {
@@ -983,6 +1016,7 @@ func (s *Server) toInboxViews(items []model.InboxItem) []InboxItemView {
 			ReceivedAt:  s.formatDateTime(it.ReceivedAt),
 			ReceivedRel: s.formatRelativeDay(it.ReceivedAt),
 			Archived:    it.Archived,
+			HasEmail:    it.HasEmail,
 			ActionState: it.ActionState,
 		}
 	}
@@ -1041,10 +1075,11 @@ func (s *Server) handleInboxDashboard(c *echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, map[string]any{
-		"actionable":     s.toInboxViews(openItems),
-		"handled":        s.toInboxViews(handledItems),
-		"staleApplied":   staleViews,
-		"topShortlisted": topViews,
+		"actionable":            s.toInboxViews(openItems),
+		"handled":               s.toInboxViews(handledItems),
+		"staleApplied":          staleViews,
+		"topShortlisted":        topViews,
+		"mailEncryptionEnabled": s.mailCipher != nil,
 		"counts": map[string]int{
 			"open":         len(openItems),
 			"nextStep":     nextStepCount,
@@ -1054,6 +1089,64 @@ func (s *Server) handleInboxDashboard(c *echo.Context) error {
 			"staleApplied": len(staleViews),
 		},
 	})
+}
+
+func (s *Server) handleGetInboxEmail(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	rec, err := s.store.GetInboxItemEmail(id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	if rec == nil {
+		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Inbox item #%d not found", id))
+	}
+	if len(rec.EncryptedEmail) == 0 {
+		return echo.NewHTTPError(http.StatusNotFound, "No email body stored for this item — run inbox scan with JOBHUNT_SECRET_KEY_BASE configured to backfill")
+	}
+	if s.mailCipher == nil {
+		return echo.NewHTTPError(http.StatusServiceUnavailable, "Email decryption key (JOBHUNT_SECRET_KEY_BASE) is not configured")
+	}
+	email, err := s.mailCipher.OpenEmail(rec.Item.MessageHash, rec.EncryptedEmail)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	return c.JSON(http.StatusOK, InboxEmailView{
+		ID:         rec.Item.ID,
+		JobID:      rec.Item.JobID,
+		Company:    rec.Item.Company,
+		Title:      rec.Item.Title,
+		JobStatus:  string(rec.Item.JobStatus),
+		Label:      rec.Item.Label,
+		Confidence: rec.Item.Confidence,
+		Evidence:   rec.Item.Evidence,
+		ReceivedAt: s.formatDateTime(rec.Item.ReceivedAt),
+		Archived:   rec.Item.Archived,
+		From:       email.From,
+		FromName:   email.FromName,
+		To:         email.To,
+		Subject:    email.Subject,
+		Date:       email.Date,
+		TextBody:   email.TextBody,
+		HTMLBody:   email.HTMLBody,
+	})
+}
+
+func (s *Server) handleInboxReclassify(c *echo.Context) error {
+	if s.mailCipher == nil {
+		return echo.NewHTTPError(http.StatusServiceUnavailable, "Email decryption key (JOBHUNT_SECRET_KEY_BASE) is not configured")
+	}
+	res, err := inbox.ReclassifyStored(s.store, s.mailCipher, false)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("reclassified stored inbox emails",
+		slog.Int("checked", res.Checked),
+		slog.Int("updated", res.Updated),
+	)
+	return c.JSON(http.StatusOK, res)
 }
 
 func (s *Server) handleResolveInboxItem(c *echo.Context) error {
@@ -1120,6 +1213,7 @@ func (s *Server) handleInboxScan(c *echo.Context) error {
 		InboxConfig: cfg,
 		SinceDays:   sinceDays,
 		DryRun:      dryRun,
+		Cipher:      s.mailCipher,
 	})
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())

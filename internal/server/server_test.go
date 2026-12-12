@@ -11,6 +11,7 @@ import (
 	"testing/fstest"
 
 	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/store"
 )
@@ -35,7 +36,11 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 	}
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	srv := New(st, Options{Host: "127.0.0.1", Port: 4321, CVNamePrefix: "CV_Test", StaticFS: staticFS, Logger: logger})
+	cipher, err := mailcrypto.New("server-test-secret-key-base-0123456789abcdef")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(st, Options{Host: "127.0.0.1", Port: 4321, CVNamePrefix: "CV_Test", StaticFS: staticFS, Logger: logger, MailCipher: cipher})
 	h := srv.Handler()
 
 	// 1. DNS rebinding host guard refuses foreign Host header.
@@ -119,11 +124,23 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 		t.Fatalf("shortlist.md failed: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
-	// 8. Inbox dashboard lists actionable items & resolves them (with optional job status update).
+	// 8. Inbox dashboard lists actionable items, decrypts stored emails on demand, & resolves them.
+	encBlob, err := cipher.SealEmail("h1", mailcrypto.StoredEmail{
+		From:     "recruiter@clickhouse.com",
+		FromName: "ClickHouse Recruiting",
+		To:       []string{"clickhouse@moroz.dev"},
+		Subject:  "PRIVATE-SUBJECT-INVITE Intro call",
+		Date:     "2026-12-10T10:00:00Z",
+		TextBody: "PRIVATE-BODY-TEXT We would love to schedule an interview!",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = st.DB.Exec(
-		`INSERT INTO inbox_items (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at)
-		 VALUES ('h1', 1, 'ClickHouse', 'Senior Go Engineer', 'next_step', 'high', 'schedule an interview', '2026-12-10T10:00:00Z', 0, 'open', '2026-12-10T10:00:00Z'),
-		        ('h2', 2, 'ClickHouse', 'Staff Engineer', 'received', 'high', 'application received', '2026-12-09T10:00:00Z', 1, 'done', '2026-12-09T10:00:00Z')`,
+		`INSERT INTO inbox_items (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at, encrypted_email)
+		 VALUES ('h1', 1, 'ClickHouse', 'Senior Go Engineer', 'next_step', 'high', 'schedule an interview', '2026-12-10T10:00:00Z', 0, 'open', '2026-12-10T10:00:00Z', ?),
+		        ('h2', 2, 'ClickHouse', 'Staff Engineer', 'received', 'high', 'application received', '2026-12-09T10:00:00Z', 1, 'done', '2026-12-09T10:00:00Z', NULL)`,
+		encBlob,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -136,15 +153,44 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 		t.Fatalf("GET /api/inbox status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var dash struct {
-		Actionable []InboxItemView `json:"actionable"`
-		Handled    []InboxItemView `json:"handled"`
-		Counts     map[string]int  `json:"counts"`
+		Actionable            []InboxItemView `json:"actionable"`
+		Handled               []InboxItemView `json:"handled"`
+		MailEncryptionEnabled bool            `json:"mailEncryptionEnabled"`
+		Counts                map[string]int  `json:"counts"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &dash); err != nil {
 		t.Fatal(err)
 	}
-	if len(dash.Actionable) != 1 || len(dash.Handled) != 1 || dash.Counts["archived"] != 1 {
+	if !dash.MailEncryptionEnabled || len(dash.Actionable) != 1 || !dash.Actionable[0].HasEmail || len(dash.Handled) != 1 || dash.Handled[0].HasEmail || dash.Counts["archived"] != 1 {
 		t.Fatalf("unexpected dashboard payload: %+v", dash)
+	}
+
+	// GET /api/inbox/1/email decrypts stored email cleanly and never leaks into slog.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/inbox/1/email", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/inbox/1/email status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var emailView InboxEmailView
+	if err := json.Unmarshal(rec.Body.Bytes(), &emailView); err != nil {
+		t.Fatal(err)
+	}
+	if emailView.Subject != "PRIVATE-SUBJECT-INVITE Intro call" || !strings.Contains(emailView.TextBody, "PRIVATE-BODY-TEXT") {
+		t.Fatalf("unexpected decrypted email response: %+v", emailView)
+	}
+	if strings.Contains(logBuf.String(), "PRIVATE-SUBJECT-INVITE") || strings.Contains(logBuf.String(), "PRIVATE-BODY-TEXT") {
+		t.Fatalf("decrypted email leaked into server logs")
+	}
+
+	// GET /api/inbox/2/email returns 404 when no blob is stored.
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/inbox/2/email", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for item without stored email, got %d", rec.Code)
 	}
 
 	req = httptest.NewRequest(http.MethodPatch, "http://127.0.0.1:4321/api/inbox/1", strings.NewReader(`{"actionState":"done","jobStatus":"interviewing"}`))

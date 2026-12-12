@@ -133,6 +133,7 @@ type InboxConfig struct {
 	AutoInterviewing bool              `json:"autoInterviewing,omitempty"`
 	ArchiveHandled   bool              `json:"archiveHandled,omitempty"`
 	ArchiveMailbox   string            `json:"archiveMailbox,omitempty"`
+	StoreEmails      *bool             `json:"storeEmails,omitempty"`
 }
 
 var trailingCommaRE = regexp.MustCompile(`,(\s*[}\]])`)

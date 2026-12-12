@@ -19,6 +19,7 @@ import (
 
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/store"
 )
@@ -29,6 +30,7 @@ func setCleanInboxEnv(t *testing.T, vars map[string]string) {
 		"IMAP_HOST", "IMAP_PORT", "IMAP_TLS", "IMAP_USER", "IMAP_PASSWORD", "IMAP_MAILBOXES",
 		"FASTMAIL_API_TOKEN", "JMAP_TOKEN", "JMAP_SESSION_URL", "JMAP_MAILBOXES",
 		"INBOX_PROVIDER", "INBOX_ALIAS_DOMAIN", "INBOX_PLUS_ADDRESS", "JOBHUNT_SECRETS",
+		"JOBHUNT_SECRET_KEY_BASE", "SECRET_KEY_BASE",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
@@ -839,5 +841,277 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	sort.Strings(archivedIDs)
 	if !reflect.DeepEqual(archivedIDs, []string{"M1", "M3"}) {
 		t.Fatalf("expected only M1 and M3 archived via JMAP Email/set, got %v", archivedIDs)
+	}
+}
+
+func TestClassifierConfirmationFalsePositives(t *testing.T) {
+	cases := []struct {
+		name     string
+		subject  string
+		body     string
+		wantLbl  Label
+		wantConf string
+	}{
+		{
+			name:     "Buffer conditional invite in confirmation",
+			subject:  "Thank you for applying to Buffer",
+			body:     "Thanks for applying! If your skills match what we need, we will invite you to interview with our team.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Databricks bare goodtime.io domain in confirmation",
+			subject:  "Application confirmation — Databricks",
+			body:     "We received your application. Please whitelist emails from @databricks.com and @goodtime.io so you don't miss updates.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "WunderGraph conditional set up a chat in confirmation",
+			subject:  "Thanks for applying to WunderGraph",
+			body:     "Thank you for your interest! If there's a fit, we'll reach out to set up a chat.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Ashby hiring process mentioning technical screen in confirmation",
+			subject:  "Thank you for applying to Ashby",
+			body:     "We appreciate your interest. Our hiring process typically includes an intro call and a technical screen.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "ATS security code verification email",
+			subject:  "Security code for your application",
+			body:     "Please paste this code into the security code field on your application: 849201",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "High-volume unfortunately disclaimer in confirmation",
+			subject:  "Thank you for applying",
+			body:     "Thank you for applying! Unfortunately, due to the high volume of applications, we cannot respond to every applicant.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Real interview invite with pick a time",
+			subject:  "Ontzorgd — Kennismaking",
+			body:     "Hi Karol, we liked your profile! Please pick a time that works for you next week.",
+			wantLbl:  LabelNextStep,
+			wantConf: "high",
+		},
+		{
+			name:     "Real interview invite with Calendly URL",
+			subject:  "Next steps at Acme",
+			body:     "Hi! Let's chat — book here: https://calendly.com/acme-recruiting/30min",
+			wantLbl:  LabelNextStep,
+			wantConf: "high",
+		},
+		{
+			name:     "Real rejection starting with thank you for applying",
+			subject:  "Update on your application",
+			body:     "Thank you for applying to Acme. We have decided not to move forward with your application at this time.",
+			wantLbl:  LabelRejected,
+			wantConf: "high",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.subject, tc.body)
+			if got.Label != tc.wantLbl || got.Confidence != tc.wantConf {
+				t.Fatalf("Classify = %+v, want label=%s conf=%s", got, tc.wantLbl, tc.wantConf)
+			}
+		})
+	}
+}
+
+func TestEncryptedEmailStorageBackfillAndReclassify(t *testing.T) {
+	mailbox := []string{
+		makeRFC5322(1, `"Acme Talent" <careers@acme.com>`, "CANARY-SUBJ-1 Application received", "CANARY-BODY-1 We have received your application for Senior Engineer. If there is a fit we will set up a chat.", "", "acme@example.dev"),
+		makeRFC5322(2, "Mom <mom@gmail.com>", "PRIVATE-CANARY-SUBJ", "PRIVATE-CANARY-BODY", "", "personal@example.dev"),
+	}
+	port, _, closeFn := startFakeImap(t, mailbox)
+	defer closeFn()
+
+	const keyBase = "test-secret-key-base-with-plenty-of-entropy-1234567890"
+	setCleanInboxEnv(t, map[string]string{
+		"IMAP_HOST":     "127.0.0.1",
+		"IMAP_PORT":     strconv.Itoa(port),
+		"IMAP_TLS":      "false",
+		"IMAP_USER":     "me",
+		"IMAP_PASSWORD": "pw",
+	})
+
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/jobs/1", Title: "Senior Engineer", Company: "Acme"},
+	})
+	_ = st.SetStatus(1, model.StatusApplied, "cli", "")
+
+	// 1. Scan WITHOUT key -> stores metadata only, hasEmail=false.
+	res1, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{AliasDomain: "example.dev"},
+		SinceDays:   30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.StoredEmails || res1.Related != 1 {
+		t.Fatalf("unexpected scan1 result: %+v", res1)
+	}
+	items1, _ := st.ListInboxItems("all", 10)
+	if len(items1) != 1 || items1[0].HasEmail {
+		t.Fatalf("expected 1 item without email blob, got %+v", items1)
+	}
+
+	// Simulate an old false-positive classification before backfill.
+	if err := st.UpdateInboxItemClassification(items1[0].ID, string(LabelNextStep), "high", "set up a chat", "open"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Scan WITH JOBHUNT_SECRET_KEY_BASE -> automatically backfills encrypted_email without duplicating rows.
+	t.Setenv("JOBHUNT_SECRET_KEY_BASE", keyBase)
+	res2, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{AliasDomain: "example.dev"},
+		SinceDays:   30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res2.StoredEmails || res2.Backfilled != 1 || len(res2.Matches) != 0 {
+		t.Fatalf("expected 1 backfilled encrypted email and 0 new matches, got %+v", res2)
+	}
+
+	// Raw DB blob must NOT contain plaintext subject/body, and must decrypt cleanly with per-row key.
+	rec, err := st.GetInboxItemEmail(items1[0].ID)
+	if err != nil || rec == nil || len(rec.EncryptedEmail) == 0 {
+		t.Fatalf("expected encrypted email blob, got rec=%+v err=%v", rec, err)
+	}
+	if strings.Contains(string(rec.EncryptedEmail), "CANARY") {
+		t.Fatal("plaintext CANARY leaked into encrypted_email blob")
+	}
+	cipher, err := mailcrypto.New(keyBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened, err := cipher.OpenEmail(rec.Item.MessageHash, rec.EncryptedEmail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(opened.Subject, "CANARY-SUBJ-1") || !strings.Contains(opened.TextBody, "CANARY-BODY-1") {
+		t.Fatalf("decrypted email mismatch: %+v", opened)
+	}
+	if opened.From != "careers@acme.com" {
+		t.Fatalf("unexpected From: %q", opened.From)
+	}
+
+	// 3. ReclassifyStored fixes the old false-positive open next_step -> received (done) offline.
+	rcRes, err := ReclassifyStored(st, cipher, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rcRes.Checked != 1 || rcRes.Updated != 1 {
+		t.Fatalf("unexpected reclassify result: %+v", rcRes)
+	}
+	itemsAfter, _ := st.ListInboxItems("all", 10)
+	if len(itemsAfter) != 1 || itemsAfter[0].Label != string(LabelReceived) || itemsAfter[0].ActionState != "done" || !itemsAfter[0].HasEmail {
+		t.Fatalf("expected reclassified received/done item with email, got %+v", itemsAfter)
+	}
+}
+
+func TestAgentReviewExportStrictlyAliasOnly(t *testing.T) {
+	const keyBase = "agent-review-secret-key-base-0123456789abcdef"
+	setCleanInboxEnv(t, map[string]string{
+		"JOBHUNT_SECRET_KEY_BASE": keyBase,
+	})
+	cipher, err := mailcrypto.New(keyBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/acme/1", Title: "Senior Go Engineer", Company: "Acme"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/globex/2", Title: "Staff Engineer", Company: "Globex"},
+	})
+	_ = st.SetStatus(1, model.StatusApplied, "cli", "")
+	_ = st.SetStatus(2, model.StatusApplied, "cli", "")
+
+	seal := func(hash string, to []string, subj, body string) []byte {
+		b, err := cipher.SealEmail(hash, mailcrypto.StoredEmail{
+			From:     "careers@example.com",
+			To:       to,
+			Subject:  subj,
+			Date:     "2026-12-12T10:00:00Z",
+			TextBody: body,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Row 1: genuine job-specific alias (acme@example.dev, matched_via = 'alias') -> MUST be exported.
+	b1 := seal("h-alias", []string{"acme@example.dev"}, "ALIAS-OK-SUBJ", "ALIAS-OK-BODY Thank you for applying.")
+	// Row 2: non-alias company match (personal@example.dev, matched_via = 'company') -> MUST NOT be exported.
+	b2 := seal("h-company", []string{"personal@example.dev"}, "NON-ALIAS-CANARY-SUBJ", "NON-ALIAS-CANARY-BODY")
+	// Row 3: DB says matched_via='alias' but decrypted recipient is personal@example.dev (not matching Globex) -> MUST be blocked by defense-in-depth check!
+	b3 := seal("h-tampered", []string{"personal@example.dev"}, "TAMPERED-CANARY-SUBJ", "TAMPERED-CANARY-BODY")
+
+	for _, r := range []struct {
+		hash       string
+		jobID      int64
+		company    string
+		matchedVia string
+		blob       []byte
+	}{
+		{"h-alias", 1, "Acme", "alias", b1},
+		{"h-company", 2, "Globex", "company", b2},
+		{"h-tampered", 2, "Globex", "alias", b3},
+	} {
+		if _, err := st.DB.Exec(
+			`INSERT INTO inbox_items (message_hash, job_id, company, title, label, confidence, evidence, received_at, archived, action_state, created_at, encrypted_email, matched_via)
+			 VALUES (?, ?, ?, 'Engineer', 'next_step', 'high', 'false positive', '2026-12-12T10:00:00Z', 0, 'open', '2026-12-12T10:00:00Z', ?, ?)`,
+			r.hash, r.jobID, r.company, r.blob, r.matchedVia,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exp, err := ExportAgentReview(st, cipher, config.InboxConfig{AliasDomain: "example.dev"}, "open", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawExp, _ := json.Marshal(exp)
+	if strings.Contains(string(rawExp), "CANARY") {
+		t.Fatalf("non-alias email leaked into agent review export: %s", rawExp)
+	}
+	if exp.Count != 1 || exp.Items[0].ID != 1 || exp.Items[0].Subject != "ALIAS-OK-SUBJ" || exp.SkippedNonAlias != 1 {
+		t.Fatalf("unexpected export result: %+v", exp)
+	}
+
+	// Import verdict turning false-positive next_step (#1) into received (done).
+	impRes, err := ImportAgentReview(st, []byte(`[{"id":1,"label":"received","confidence":"high","evidence":"Automated confirmation email"}]`), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if impRes.Imported != 1 || impRes.Updated != 1 || len(impRes.Errors) != 0 {
+		t.Fatalf("unexpected import result: %+v", impRes)
+	}
+	openAfter, _ := st.ListInboxItems("open", 50)
+	for _, it := range openAfter {
+		if it.ID == 1 {
+			t.Fatalf("expected item #1 to be resolved as done, still open: %+v", it)
+		}
 	}
 }

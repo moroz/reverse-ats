@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS inbox_items (
   archived INTEGER NOT NULL DEFAULT 0,
   action_state TEXT NOT NULL DEFAULT 'open',
   created_at TEXT NOT NULL,
-  resolved_at TEXT
+  resolved_at TEXT,
+  encrypted_email BLOB,
+  matched_via TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS inbox_items_state ON inbox_items(action_state, received_at DESC);
 CREATE INDEX IF NOT EXISTS inbox_items_job ON inbox_items(job_id, received_at DESC);
@@ -240,11 +242,12 @@ func Open(opts OpenOptions) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("sqlite pragmas: %w", err)
 	}
-	if _, err := db.Exec(SchemaSQL); err != nil {
+	st := &Store{DB: db, Backend: BackendSQLite}
+	if err := st.EnsureSchema(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("sqlite schema: %w", err)
 	}
-	return &Store{DB: db, Backend: BackendSQLite}, nil
+	return st, nil
 }
 
 // OpenMemory opens an isolated in-memory SQLite database for tests.
@@ -272,10 +275,44 @@ func (s *Store) Close() error {
 	return s.DB.Close()
 }
 
-// EnsureSchema ensures the tables exist on remote Turso databases (useful on `jobhunt init`).
+// EnsureSchema ensures the tables and columns exist on SQLite and Turso databases.
 func (s *Store) EnsureSchema() error {
-	_, err := s.DB.Exec(SchemaSQL)
-	return err
+	if _, err := s.DB.Exec(SchemaSQL); err != nil {
+		return err
+	}
+	return s.ensureInboxEmailColumn()
+}
+
+func (s *Store) ensureInboxEmailColumn() error {
+	rows, err := s.DB.Query("SELECT name FROM pragma_table_info('inbox_items')")
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !cols["encrypted_email"] {
+		if _, err := s.DB.Exec("ALTER TABLE inbox_items ADD COLUMN encrypted_email BLOB"); err != nil {
+			return err
+		}
+	}
+	if !cols["matched_via"] {
+		if _, err := s.DB.Exec("ALTER TABLE inbox_items ADD COLUMN matched_via TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func NowISO() string {
@@ -909,22 +946,42 @@ func (s *Store) GetStats() (model.PipelineStats, error) {
 	}, nil
 }
 
+func scanInboxItemRow(sc rowScanner) (model.InboxItem, error) {
+	var it model.InboxItem
+	var jobStatus string
+	var archivedInt, hasEmailInt int
+	if err := sc.Scan(
+		&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &jobStatus,
+		&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archivedInt, &hasEmailInt, &it.MatchedVia, &it.ActionState, &it.CreatedAt, &it.ResolvedAt,
+	); err != nil {
+		return model.InboxItem{}, err
+	}
+	it.JobStatus = model.Status(jobStatus)
+	it.Archived = archivedInt != 0
+	it.HasEmail = hasEmailInt != 0
+	return it, nil
+}
+
+const inboxItemSelectSQL = `SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
+	                   i.label, i.confidence, i.evidence, i.received_at, i.archived,
+	                   CASE WHEN i.encrypted_email IS NOT NULL THEN 1 ELSE 0 END,
+	                   COALESCE(i.matched_via, ''),
+	                   i.action_state, i.created_at, i.resolved_at
+	            FROM inbox_items i
+	            LEFT JOIN jobs j ON j.id = i.job_id`
+
 func (s *Store) ListInboxItems(actionState string, limit int) ([]model.InboxItem, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	var rows *sql.Rows
 	var err error
-	baseSQL := `SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
-	                   i.label, i.confidence, i.evidence, i.received_at, i.archived, i.action_state, i.created_at, i.resolved_at
-	            FROM inbox_items i
-	            LEFT JOIN jobs j ON j.id = i.job_id`
 	if actionState == "open" {
-		rows, err = s.DB.Query(baseSQL+" WHERE i.action_state = 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+		rows, err = s.DB.Query(inboxItemSelectSQL+" WHERE i.action_state = 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
 	} else if actionState == "handled" {
-		rows, err = s.DB.Query(baseSQL+" WHERE i.action_state != 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+		rows, err = s.DB.Query(inboxItemSelectSQL+" WHERE i.action_state != 'open' ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
 	} else {
-		rows, err = s.DB.Query(baseSQL+" ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
+		rows, err = s.DB.Query(inboxItemSelectSQL+" ORDER BY i.received_at DESC, i.id DESC LIMIT ?", limit)
 	}
 	if err != nil {
 		return nil, err
@@ -933,20 +990,135 @@ func (s *Store) ListInboxItems(actionState string, limit int) ([]model.InboxItem
 
 	out := []model.InboxItem{}
 	for rows.Next() {
+		it, err := scanInboxItemRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListJobInboxItems(jobID int64) ([]model.InboxItem, error) {
+	rows, err := s.DB.Query(inboxItemSelectSQL+" WHERE i.job_id = ? ORDER BY i.received_at DESC, i.id DESC LIMIT 100", jobID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []model.InboxItem{}
+	for rows.Next() {
+		it, err := scanInboxItemRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+type InboxEmailRecord struct {
+	Item           model.InboxItem
+	EncryptedEmail []byte
+}
+
+func (s *Store) GetInboxItemEmail(id int64) (*InboxEmailRecord, error) {
+	row := s.DB.QueryRow(
+		`SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
+		        i.label, i.confidence, i.evidence, i.received_at, i.archived,
+		        CASE WHEN i.encrypted_email IS NOT NULL THEN 1 ELSE 0 END,
+		        COALESCE(i.matched_via, ''),
+		        i.action_state, i.created_at, i.resolved_at, i.encrypted_email
+		 FROM inbox_items i LEFT JOIN jobs j ON j.id = i.job_id WHERE i.id = ?`, id,
+	)
+	var it model.InboxItem
+	var jobStatus string
+	var archivedInt, hasEmailInt int
+	var blob []byte
+	err := row.Scan(
+		&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &jobStatus,
+		&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archivedInt, &hasEmailInt, &it.MatchedVia,
+		&it.ActionState, &it.CreatedAt, &it.ResolvedAt, &blob,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	it.JobStatus = model.Status(jobStatus)
+	it.Archived = archivedInt != 0
+	it.HasEmail = hasEmailInt != 0
+	return &InboxEmailRecord{Item: it, EncryptedEmail: blob}, nil
+}
+
+func (s *Store) ListInboxItemEmails(limit int) ([]InboxEmailRecord, error) {
+	return s.listInboxEmailsWhere("i.encrypted_email IS NOT NULL", limit)
+}
+
+// ListAliasInboxEmails returns ONLY encrypted emails matched via a job-specific alias address.
+func (s *Store) ListAliasInboxEmails(actionState string, limit int) ([]InboxEmailRecord, error) {
+	where := "i.encrypted_email IS NOT NULL AND i.matched_via = 'alias'"
+	if actionState == "open" {
+		where += " AND i.action_state = 'open'"
+	} else if actionState == "handled" {
+		where += " AND i.action_state != 'open'"
+	}
+	return s.listInboxEmailsWhere(where, limit)
+}
+
+func (s *Store) listInboxEmailsWhere(where string, limit int) ([]InboxEmailRecord, error) {
+	if limit <= 0 || limit > 2000 {
+		limit = 500
+	}
+	rows, err := s.DB.Query(
+		`SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
+		        i.label, i.confidence, i.evidence, i.received_at, i.archived,
+		        CASE WHEN i.encrypted_email IS NOT NULL THEN 1 ELSE 0 END,
+		        COALESCE(i.matched_via, ''),
+		        i.action_state, i.created_at, i.resolved_at, i.encrypted_email
+		 FROM inbox_items i LEFT JOIN jobs j ON j.id = i.job_id
+		 WHERE `+where+`
+		 ORDER BY i.received_at DESC, i.id DESC LIMIT ?`, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InboxEmailRecord
+	for rows.Next() {
 		var it model.InboxItem
 		var jobStatus string
-		var archivedInt int
+		var archivedInt, hasEmailInt int
+		var blob []byte
 		if err := rows.Scan(
 			&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &jobStatus,
-			&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archivedInt, &it.ActionState, &it.CreatedAt, &it.ResolvedAt,
+			&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archivedInt, &hasEmailInt, &it.MatchedVia,
+			&it.ActionState, &it.CreatedAt, &it.ResolvedAt, &blob,
 		); err != nil {
 			return nil, err
 		}
 		it.JobStatus = model.Status(jobStatus)
 		it.Archived = archivedInt != 0
-		out = append(out, it)
+		it.HasEmail = hasEmailInt != 0
+		out = append(out, InboxEmailRecord{Item: it, EncryptedEmail: blob})
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) UpdateInboxItemClassification(id int64, label, confidence, evidence, actionState string) error {
+	now := NowISO()
+	var resolvedAt any
+	if actionState != "open" {
+		resolvedAt = now
+	}
+	_, err := s.DB.Exec(
+		`UPDATE inbox_items
+		 SET label = ?, confidence = ?, evidence = ?, action_state = ?, resolved_at = ?
+		 WHERE id = ?`,
+		label, confidence, evidence, actionState, resolvedAt, id,
+	)
+	return err
 }
 
 func (s *Store) ResolveInboxItem(id int64, actionState string, jobStatus model.Status) (*model.InboxItem, error) {
@@ -984,21 +1156,11 @@ func (s *Store) ResolveInboxItem(id int64, actionState string, jobStatus model.S
 			return nil, err
 		}
 	}
-	row := s.DB.QueryRow(
-		`SELECT i.id, i.message_hash, i.job_id, i.company, i.title, COALESCE(j.status, 'applied'),
-		        i.label, i.confidence, i.evidence, i.received_at, i.archived, i.action_state, i.created_at, i.resolved_at
-		 FROM inbox_items i LEFT JOIN jobs j ON j.id = i.job_id WHERE i.id = ?`, id)
-	var it model.InboxItem
-	var stStr string
-	var archInt int
-	if err := row.Scan(
-		&it.ID, &it.MessageHash, &it.JobID, &it.Company, &it.Title, &stStr,
-		&it.Label, &it.Confidence, &it.Evidence, &it.ReceivedAt, &archInt, &it.ActionState, &it.CreatedAt, &it.ResolvedAt,
-	); err != nil {
+	row := s.DB.QueryRow(inboxItemSelectSQL+" WHERE i.id = ?", id)
+	it, err := scanInboxItemRow(row)
+	if err != nil {
 		return nil, err
 	}
-	it.JobStatus = model.Status(stStr)
-	it.Archived = archInt != 0
 	return &it, nil
 }
 

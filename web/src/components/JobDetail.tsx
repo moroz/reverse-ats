@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Check, Copy, ExternalLink, History, MessageSquarePlus, Minus, Plus } from "lucide-react";
+import { AlertTriangle, Check, Copy, ExternalLink, History, MailOpen, MessageSquarePlus, Minus, Plus } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -12,8 +12,9 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { Link, useRouter } from "@/lib/router";
 import { cvFilename } from "@/lib/safe";
-import { STATUSES, type JobDetailView, type RelatedJobView, type Status } from "@/lib/types";
+import { STATUSES, type InboxItemView, type JobDetailView, type RelatedJobView, type Status } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { EmailViewerDialog, InboxLabelBadge } from "./EmailViewerDialog";
 import { RemotePill, SalaryBadge, ScoreBadge, StatusBadge, VerdictPill } from "./job-badges";
 import { useToast } from "./Toast";
 
@@ -62,6 +63,7 @@ export function JobDetailPanel({
   const [statusNote, setStatusNote] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [viewingEmail, setViewingEmail] = useState<InboxItemView | null>(null);
 
   if (job !== prevJob) {
     setPrevJob(job);
@@ -265,6 +267,37 @@ export function JobDetailPanel({
         )}
       </Section>
 
+      {!!j.emails?.length && (
+        <Section title={`Emails (${j.emails.length})`}>
+          <ul className="divide-y rounded-md border">
+            {j.emails.map((em) => (
+              <li key={em.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-sm">
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                  <InboxLabelBadge label={em.label} confidence={em.confidence} />
+                  {em.archived && (
+                    <Badge variant="secondary" className="rounded-md px-1.5 text-[11px] font-medium">
+                      Archived
+                    </Badge>
+                  )}
+                  <span className="num text-xs text-muted-foreground" title={em.receivedAt}>
+                    {em.receivedAt}
+                  </span>
+                  {em.evidence && (
+                    <span className="truncate font-mono text-xs text-muted-foreground">&ldquo;{em.evidence}&rdquo;</span>
+                  )}
+                </div>
+                {em.hasEmail && (
+                  <Button type="button" variant="outline" size="sm" onClick={() => setViewingEmail(em)}>
+                    <MailOpen className="size-3.5" aria-hidden />
+                    Read email
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
       <Section title="Timeline">
         <form
           className="mb-4 flex flex-col gap-2"
@@ -361,6 +394,7 @@ export function JobDetailPanel({
           ))}
         </ul>
       </Section>
+      <EmailViewerDialog item={viewingEmail} onClose={() => setViewingEmail(null)} />
     </article>
   );
 }

@@ -273,7 +273,9 @@ type InboxItem struct {
 	Evidence    string  `json:"evidence"`    // <= 80 chars, never raw subject/body
 	ReceivedAt  string  `json:"receivedAt"`
 	Archived    bool    `json:"archived"`
-	ActionState string  `json:"actionState"` // open | done | dismissed
+	HasEmail    bool    `json:"hasEmail"`
+	MatchedVia  string  `json:"matchedVia,omitempty"` // alias | company | platform
+	ActionState string  `json:"actionState"`          // open | done | dismissed
 	CreatedAt   string  `json:"createdAt"`
 	ResolvedAt  *string `json:"resolvedAt"`
 }

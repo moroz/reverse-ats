@@ -218,12 +218,30 @@ func headerParam(hdr, name string) string {
 	return m[2]
 }
 
-// ExtractText extracts readable text from a raw RFC 5322 / MIME email (prefers text/plain, falls back to stripped HTML).
-func ExtractText(raw []byte) string {
-	return extractTextDepth(raw, 0)
+// EmailBody holds both extracted plain text (used for classification & clean reading)
+// and optional HTML body (for sandboxed rich viewing in the CRM UI).
+type EmailBody struct {
+	Text string
+	HTML string
 }
 
-func extractTextDepth(raw []byte, depth int) string {
+// ExtractText extracts readable text from a raw RFC 5322 / MIME email (prefers text/plain, falls back to stripped HTML).
+func ExtractText(raw []byte) string {
+	return ExtractBody(raw).Text
+}
+
+// ExtractBody extracts both plain text and HTML from a raw RFC 5322 / MIME email.
+func ExtractBody(raw []byte) EmailBody {
+	text, html := extractBodyDepth(raw, 0)
+	text = strings.TrimSpace(text)
+	html = strings.TrimSpace(html)
+	if text == "" && html != "" {
+		text = strings.TrimSpace(normalize.HTMLToText(html))
+	}
+	return EmailBody{Text: text, HTML: html}
+}
+
+func extractBodyDepth(raw []byte, depth int) (plainOut string, htmlOut string) {
 	headers, body := splitHeaderBody(raw)
 	ctype := strings.ToLower(headers["content-type"])
 	if ctype == "" {
@@ -232,48 +250,33 @@ func extractTextDepth(raw []byte, depth int) string {
 	if depth < 5 && strings.HasPrefix(ctype, "multipart/") {
 		boundary := headerParam(headers["content-type"], "boundary")
 		if boundary == "" {
-			return ""
+			return "", ""
 		}
 		sep := []byte("--" + boundary)
 		rawParts := bytes.Split(body, sep)
 		if len(rawParts) <= 1 {
-			return ""
+			return "", ""
 		}
-		type decodedPart struct {
-			ctype string
-			text  string
-		}
-		var parts []decodedPart
+		var plainParts []string
+		var htmlParts []string
 		for _, p := range rawParts[1:] {
 			if bytes.HasPrefix(p, []byte("--")) {
 				continue
 			}
 			p = bytes.TrimPrefix(p, []byte("\r\n"))
 			p = bytes.TrimPrefix(p, []byte("\n"))
-			ph, _ := splitHeaderBody(p)
-			pct := strings.ToLower(ph["content-type"])
-			if pct == "" {
-				pct = "text/plain"
+			pt, ph := extractBodyDepth(p, depth+1)
+			if strings.TrimSpace(pt) != "" {
+				plainParts = append(plainParts, pt)
 			}
-			parts = append(parts, decodedPart{ctype: pct, text: extractTextDepth(p, depth+1)})
-		}
-		if strings.HasPrefix(ctype, "multipart/alternative") {
-			for _, p := range parts {
-				if strings.HasPrefix(p.ctype, "text/plain") && strings.TrimSpace(p.text) != "" {
-					return p.text
-				}
+			if strings.TrimSpace(ph) != "" {
+				htmlParts = append(htmlParts, ph)
 			}
 		}
-		var joined []string
-		for _, p := range parts {
-			if p.text != "" {
-				joined = append(joined, p.text)
-			}
-		}
-		return strings.Join(joined, "\n")
+		return strings.Join(plainParts, "\n"), strings.Join(htmlParts, "\n")
 	}
 	if !strings.HasPrefix(ctype, "text/") {
-		return ""
+		return "", ""
 	}
 	cte := strings.ToLower(strings.TrimSpace(headers["content-transfer-encoding"]))
 	var data []byte
@@ -296,7 +299,7 @@ func extractTextDepth(raw []byte, depth int) string {
 	}
 	text := decodeCharset(data, charset)
 	if strings.HasPrefix(ctype, "text/html") {
-		return normalize.HTMLToText(text)
+		return "", text
 	}
-	return text
+	return text, ""
 }

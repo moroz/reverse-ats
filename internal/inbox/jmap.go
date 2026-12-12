@@ -487,12 +487,12 @@ func (c *JmapClient) FetchMetadata(ctx context.Context, ids []string) ([]JmapMet
 	return out, nil
 }
 
-// FetchBodies fetches body text ONLY for plausible application mail (Stage 3).
-func (c *JmapClient) FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]string, error) {
+// FetchBodies fetches body text and optional HTML ONLY for plausible application mail (Stage 3).
+func (c *JmapClient) FetchBodies(ctx context.Context, ids []string, maxBytes int) (map[string]EmailBody, error) {
 	if maxBytes <= 0 {
 		maxBytes = 150000
 	}
-	out := make(map[string]string, len(ids))
+	out := make(map[string]EmailBody, len(ids))
 	for i := 0; i < len(ids); i += 50 {
 		chunk := ids[i:min(i+50, len(ids))]
 		res, err := c.call(ctx, "Email/get", map[string]any{
@@ -539,15 +539,12 @@ func (c *JmapClient) FetchBodies(ctx context.Context, ids []string, maxBytes int
 				}
 				return strings.Join(segs, "\n")
 			}
-			if plain := strings.TrimSpace(readParts(e["textBody"])); plain != "" {
-				out[id] = plain
-				continue
+			plain := strings.TrimSpace(readParts(e["textBody"]))
+			htmlBody := strings.TrimSpace(readParts(e["htmlBody"]))
+			if plain == "" && htmlBody != "" {
+				plain = strings.TrimSpace(normalize.HTMLToText(htmlBody))
 			}
-			if htmlBody := strings.TrimSpace(readParts(e["htmlBody"])); htmlBody != "" {
-				out[id] = normalize.HTMLToText(htmlBody)
-			} else {
-				out[id] = ""
-			}
+			out[id] = EmailBody{Text: plain, HTML: htmlBody}
 		}
 	}
 	return out, nil

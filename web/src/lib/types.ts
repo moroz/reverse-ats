@@ -64,6 +64,7 @@ export interface JobDetailView extends JobListView {
   salaryRaw: { min: number | null; max: number | null; currency: string | null; period: string | null };
   events: Array<{ id: number; at: string; atRel: string; kind: string; actor: string; detail: string }>;
   sightings: Array<{ id: number; source: string; url: string | null; rawUrl: string; seen: string }>;
+  emails?: InboxItemView[];
   related: { prior: RelatedJobView[]; open: RelatedJobView[] };
 }
 
@@ -101,7 +102,28 @@ export interface InboxItemView {
   receivedAt: string;
   receivedRel: string;
   archived: boolean;
+  hasEmail: boolean;
   actionState: "open" | "done" | "dismissed";
+}
+
+export interface InboxEmailView {
+  id: number;
+  jobId: number;
+  company: string;
+  title: string;
+  jobStatus: Status;
+  label: "next_step" | "rejected" | "received" | "unknown";
+  confidence: "high" | "low";
+  evidence: string;
+  receivedAt: string;
+  archived: boolean;
+  from: string;
+  fromName?: string;
+  to?: string[];
+  subject: string;
+  date: string;
+  textBody: string;
+  htmlBody?: string;
 }
 
 export interface InboxDashboardResponse {
@@ -109,6 +131,7 @@ export interface InboxDashboardResponse {
   handled: InboxItemView[];
   staleApplied: JobListView[];
   topShortlisted: JobListView[];
+  mailEncryptionEnabled: boolean;
   counts: {
     open: number;
     nextStep: number;
@@ -122,10 +145,17 @@ export interface InboxDashboardResponse {
 export interface InboxScanResponse {
   scanned: number;
   related: number;
+  backfilled: number;
   archived: number;
   actionable: number;
+  storedEmails: boolean;
   provider: string;
   aliasMatching: boolean;
+}
+
+export interface InboxReclassifyResponse {
+  checked: number;
+  updated: number;
 }
 
 export interface JobsPageResponse {

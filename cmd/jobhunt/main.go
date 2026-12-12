@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/server"
 	"github.com/moroz/reverse-ats/internal/store"
@@ -57,8 +59,16 @@ CRM & Web UI
   stats [--json]
 
 Inbox
-  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--dry-run] [--llm-verify] [--json]
-                                    privacy-gated JMAP/IMAP scan for rejections, confirmations, and interview invites
+  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--backfill] [--dry-run] [--llm-verify] [--json]
+                                    privacy-gated JMAP/IMAP scan (compresses & encrypts matched emails when JOBHUNT_SECRET_KEY_BASE is set)
+  inbox list [--state open|handled|all] [--json]
+                                    list persisted inbox items (metadata only)
+  inbox export [--state open|all] [--limit N] [--json]
+                                    export ONLY job-specific alias emails for LLM/agent classification
+  inbox import <results.json | -> [--dry-run] [--json]
+                                    import agent-classified inbox verdicts back into inbox_items
+  inbox reclassify [--dry-run] [--json]
+                                    re-run regex classifier over stored encrypted emails locally
 
 Other
   version                           print version
@@ -207,6 +217,8 @@ func cmdInit() error {
 # IMAP_PASSWORD=<app password>
 # IMAP_MAILBOXES=INBOX,Archive
 # INBOX_ALIAS_DOMAIN=example.dev
+# Compress & encrypt matched job emails in the DB (per-row BLAKE3 + ChaCha20-Poly1305):
+# JOBHUNT_SECRET_KEY_BASE=<32+ random bytes, e.g. openssl rand -base64 32>
 # ANTHROPIC_API_KEY=
 # OPENAI_API_KEY=
 `
@@ -655,9 +667,145 @@ func cmdStats(st *store.Store, args []string) error {
 }
 
 func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	if len(args) > 0 && args[0] == "list" {
+		fs := flag.NewFlagSet("inbox list", flag.ContinueOnError)
+		state := fs.String("state", "open", "open | handled | all")
+		limit := fs.Int("limit", 200, "max items")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
+			return err
+		}
+		items, err := st.ListInboxItems(*state, *limit)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(items)
+			return nil
+		}
+		if len(items) == 0 {
+			fmt.Println("(none)")
+			return nil
+		}
+		for _, it := range items {
+			d := it.ReceivedAt
+			if len(d) >= 10 {
+				d = d[:10]
+			}
+			encTag := ""
+			if it.HasEmail {
+				encTag = " [email]"
+			}
+			fmt.Printf("  [%d] #%d %s — %s: %s (%s) %s [%s]%s  %q\n",
+				it.ID, it.JobID, it.Company, it.Title, it.Label, it.Confidence, d, it.ActionState, encTag, it.Evidence)
+		}
+		return nil
+	}
+	if len(args) > 0 && args[0] == "export" {
+		fs := flag.NewFlagSet("inbox export", flag.ContinueOnError)
+		state := fs.String("state", "open", "open | handled | all")
+		limit := fs.Int("limit", 50, "max alias-matched emails")
+		asJSON := fs.Bool("json", false, "print alias-verified emails directly as JSON (no temp file)")
+		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
+			return err
+		}
+		cfg, err := config.LoadInbox(paths)
+		if err != nil {
+			return err
+		}
+		cipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+		if err != nil {
+			return err
+		}
+		exp, err := inbox.ExportAgentReview(st, cipher, cfg, *state, *limit)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(exp)
+			return nil
+		}
+		if exp.Count == 0 {
+			fmt.Println("No job-alias emails to review.")
+			return nil
+		}
+		if err := inbox.WriteAgentReviewBatch(paths, exp); err != nil {
+			return err
+		}
+		fmt.Printf("Wrote %d job-alias email(s) to %s (chmod 600)\nClassify them, write %s, then: jobhunt inbox import %s\n",
+			exp.Count, exp.File, exp.ResultsFile, exp.ResultsFile)
+		return nil
+	}
+	if len(args) > 0 && args[0] == "import" {
+		fs := flag.NewFlagSet("inbox import", flag.ContinueOnError)
+		dryRun := fs.Bool("dry-run", false, "preview changes without writing DB")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: jobhunt inbox import <results.json | -> [--dry-run] [--json]")
+		}
+		src := fs.Arg(0)
+		var raw []byte
+		var err error
+		if src == "-" {
+			raw, err = io.ReadAll(io.LimitReader(os.Stdin, 16<<20))
+		} else {
+			raw, err = os.ReadFile(src)
+		}
+		if err != nil {
+			return err
+		}
+		res, err := inbox.ImportAgentReview(st, raw, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(res)
+			return nil
+		}
+		dryNote := ""
+		if *dryRun {
+			dryNote = " (dry run)"
+		}
+		fmt.Printf("imported %d inbox verdict(s): %d updated%s\n", res.Imported, res.Updated, dryNote)
+		for _, e := range res.Errors {
+			fmt.Fprintf(os.Stderr, "  ! %s\n", e)
+		}
+		return nil
+	}
+	if len(args) > 0 && args[0] == "reclassify" {
+		fs := flag.NewFlagSet("inbox reclassify", flag.ContinueOnError)
+		dryRun := fs.Bool("dry-run", false, "preview changes without writing DB")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
+			return err
+		}
+		cipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+		if err != nil {
+			return err
+		}
+		res, err := inbox.ReclassifyStored(st, cipher, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(res)
+			return nil
+		}
+		dryNote := ""
+		if *dryRun {
+			dryNote = " (dry run)"
+		}
+		fmt.Printf("reclassified %d stored email(s): %d updated%s\n", res.Checked, res.Updated, dryNote)
+		return nil
+	}
+
 	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
 	since := fs.Int("since", 60, "lookback days")
 	dryRun := fs.Bool("dry-run", false, "do not mutate DB or archive mail")
+	backfill := fs.Bool("backfill", false, "re-fetch and re-encrypt already-seen matched emails")
 	archiveFlag := fs.Bool("archive", false, "archive matched confirmations and rejections out of INBOX")
 	noArchiveFlag := fs.Bool("no-archive", false, "disable archiving (strictly read-only)")
 	archiveMailbox := fs.String("archive-mailbox", "", "destination mailbox for archived mail (default: Archive)")
@@ -691,6 +839,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		InboxConfig: cfg,
 		SinceDays:   *since,
 		DryRun:      *dryRun,
+		Backfill:    *backfill,
 		LLM:         llmCfg,
 	})
 	if err != nil {
@@ -716,8 +865,12 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	if res.Actionable > 0 {
 		actNote = fmt.Sprintf(", %d actionable", res.Actionable)
 	}
-	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s\n",
-		res.Scanned, hdrs, res.Provider, res.Related, actNote, archNote, dryNote)
+	bfNote := ""
+	if res.Backfilled > 0 {
+		bfNote = fmt.Sprintf(", %d backfilled (encrypted)", res.Backfilled)
+	}
+	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s%s\n",
+		res.Scanned, hdrs, res.Provider, res.Related, actNote, archNote, bfNote, dryNote)
 	for _, m := range res.Matches {
 		d := m.ReceivedAt
 		if len(d) >= 10 {
@@ -751,6 +904,10 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		return fmt.Errorf("embedded web UI: %w", err)
 	}
 	prof := config.LoadProfileOptional(paths)
+	mailCipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+	if err != nil {
+		return fmt.Errorf("mail encryption key: %w", err)
+	}
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -765,6 +922,7 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		Paths:        paths,
 		StaticFS:     distFS,
 		Logger:       logger,
+		MailCipher:   mailCipher,
 	})
 
 	logger.Info("starting jobhunt CRM",
