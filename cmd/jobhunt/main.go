@@ -39,6 +39,15 @@ const helpText = `jobhunt — local-first reverse ATS (single-binary Go CLI + we
 Pipeline
   init                              create config/*.toml, prompts/triage.md, data/, secrets.env, and DB
   run [--limit N] [--no-mark]       ingest → prefilter → triage → shortlist
+  scrape [--source S] [--no-ingest]
+                                    collect postings into data/raw/*.jsonl and ingest them
+                                    S = all, ats, careers, or a source type
+  sources [list] [--json]           job boards and careers pages that scrape reads, with their last result
+  sources add <type> <board | url> [--company C] [--eu] [--follow-links RE] [--max-links N] [--domain D]
+  sources import <file.jsonl | ->
+  sources enable | disable | remove <id> [<id> ...]
+  detect-ats <careers-url> [--add] [--company C] [--json]
+                                    find a company's job board, and add it with --add
   ingest [file.jsonl | - ...]       ingest data/raw/*.jsonl, explicit files, or stdin ('-')
   dedup                             re-run fuzzy duplicate merge across the DB
   prefilter [--all]                 deterministic hard rules from config/profile.toml
@@ -145,6 +154,12 @@ func run(args []string) error {
 
 	var cmdErr error
 	switch cmd {
+	case "scrape":
+		cmdErr = cmdScrape(ctx, st, paths, rest)
+	case "sources":
+		cmdErr = cmdSources(st, rest)
+	case "detect-ats":
+		cmdErr = cmdDetectATS(ctx, st, rest)
 	case "ingest":
 		cmdErr = cmdIngest(st, paths, rest)
 	case "dedup":
