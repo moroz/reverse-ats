@@ -95,6 +95,22 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 		t.Fatalf("POST note status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	// 4b. PUT /api/jobs/1/application stores & returns application record with resolved answers.
+	req = httptest.NewRequest(http.MethodPut, "http://127.0.0.1:4321/api/jobs/1/application", strings.NewReader(`{"applyUrl":"https://jobs.ashbyhq.com/clickhouse/1/application","atsType":"ashby","emailAlias":"clickhouse@moroz.dev","salaryAsk":"€110,000 gross/yr","answers":{"q1":"Built a Go media gateway"}}`))
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT application status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var appDetail JobDetailView
+	if err := json.Unmarshal(rec.Body.Bytes(), &appDetail); err != nil {
+		t.Fatal(err)
+	}
+	if appDetail.Application == nil || appDetail.Application.SalaryAsk == nil || *appDetail.Application.SalaryAsk != "€110,000 gross/yr" || len(appDetail.Application.Answers) != 1 {
+		t.Fatalf("unexpected application view: %+v", appDetail.Application)
+	}
+
 	// 5. POST /api/ingest accepts external JSONL payload cleanly.
 	jsonl := `{"source":"proprietary","url":"https://acme.com/jobs/42","title":"Principal Go Engineer","company":"Acme"}` + "\n"
 	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4321/api/ingest", bytes.NewBufferString(jsonl))

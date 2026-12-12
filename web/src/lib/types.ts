@@ -56,6 +56,25 @@ export interface RelatedJobView {
   when: string;
 }
 
+export interface ResolvedAnswer {
+  key: string;
+  question: string;
+  value: unknown;
+}
+
+export interface ApplicationView {
+  applyUrl: string | null;
+  atsType: string | null;
+  emailAlias: string | null;
+  salaryAsk: string | null;
+  cvVariant: string | null;
+  coverLetter: string | null;
+  notes: string | null;
+  answers: ResolvedAnswer[];
+  answersRaw?: Record<string, unknown>;
+  updatedAt: string;
+}
+
 export interface JobDetailView extends JobListView {
   description: string | null;
   triage: TriageResult | null;
@@ -65,6 +84,7 @@ export interface JobDetailView extends JobListView {
   events: Array<{ id: number; at: string; atRel: string; kind: string; actor: string; detail: string }>;
   sightings: Array<{ id: number; source: string; url: string | null; rawUrl: string; seen: string }>;
   emails?: InboxItemView[];
+  application: ApplicationView | null;
   related: { prior: RelatedJobView[]; open: RelatedJobView[] };
 }
 

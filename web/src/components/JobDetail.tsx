@@ -64,6 +64,7 @@ export function JobDetailPanel({
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [viewingEmail, setViewingEmail] = useState<InboxItemView | null>(null);
+  const [showCoverLetter, setShowCoverLetter] = useState(false);
 
   if (job !== prevJob) {
     setPrevJob(job);
@@ -131,9 +132,9 @@ export function JobDetailPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {j.url ? (
+          {j.application?.applyUrl || j.url ? (
             <Button size="sm" asChild>
-              <a href={j.url} target="_blank" rel="noopener noreferrer">
+              <a href={(j.application?.applyUrl ?? j.url)!} target="_blank" rel="noopener noreferrer">
                 Apply <ExternalLink className="size-3.5" aria-hidden />
                 <span className="sr-only">(opens in new tab)</span>
               </a>
@@ -266,6 +267,96 @@ export function JobDetailPanel({
           <p className="text-sm text-muted-foreground">Not triaged yet.</p>
         )}
       </Section>
+
+      {j.application && (
+        <Section
+          title="Application record"
+          right={<span className="num text-xs text-muted-foreground">updated {j.application.updatedAt}</span>}
+        >
+          <div className="space-y-3 text-sm">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              {j.application.atsType && (
+                <Badge variant="secondary" className="rounded-md px-1.5 font-mono uppercase">
+                  {j.application.atsType}
+                </Badge>
+              )}
+              {j.application.emailAlias && (
+                <Badge variant="outline" className="rounded-md px-2 font-mono">
+                  {j.application.emailAlias}
+                </Badge>
+              )}
+              {j.application.salaryAsk && (
+                <Badge variant="outline" className="rounded-md border-emerald-500/35 bg-emerald-500/10 px-2 font-medium text-emerald-700 dark:text-emerald-300">
+                  Ask: {j.application.salaryAsk}
+                </Badge>
+              )}
+              {j.application.cvVariant && (
+                <Badge variant="outline" className="rounded-md px-2 font-mono text-muted-foreground">
+                  {j.application.cvVariant}
+                </Badge>
+              )}
+              {j.application.applyUrl && (
+                <a
+                  href={j.application.applyUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-primary underline-offset-4 hover:underline"
+                >
+                  Direct form <ExternalLink className="size-3" aria-hidden />
+                </a>
+              )}
+            </div>
+
+            {j.application.notes && (
+              <div className="rounded-md border bg-muted/30 p-3 text-xs leading-relaxed whitespace-pre-wrap">
+                {j.application.notes}
+              </div>
+            )}
+
+            {!!j.application.answers?.length && (
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-muted-foreground">
+                  Submitted / prepared answers ({j.application.answers.length})
+                </div>
+                <dl className="divide-y rounded-md border">
+                  {j.application.answers.map((ans) => (
+                    <div key={ans.key} className="space-y-1 px-3 py-2.5">
+                      <dt className="text-xs font-semibold text-foreground">{ans.question}</dt>
+                      <dd className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground/90 select-text">
+                        {typeof ans.value === "boolean"
+                          ? ans.value
+                            ? "Yes"
+                            : "No"
+                          : typeof ans.value === "string"
+                            ? ans.value
+                            : JSON.stringify(ans.value)}
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            )}
+
+            {j.application.coverLetter && (
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setShowCoverLetter((v) => !v)}
+                >
+                  {showCoverLetter ? "Hide cover letter" : "Show cover letter"}
+                </Button>
+                {showCoverLetter && (
+                  <div className="mt-2 rounded-md border bg-muted/20 p-3 text-sm leading-relaxed whitespace-pre-wrap select-text">
+                    {j.application.coverLetter}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </Section>
+      )}
 
       {!!j.emails?.length && (
         <Section title={`Emails (${j.emails.length})`}>

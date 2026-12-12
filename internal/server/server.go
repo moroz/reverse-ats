@@ -247,6 +247,8 @@ func (s *Server) registerRoutes() {
 	api.POST("/jobs", s.handleCreateJob)
 	api.POST("/jobs/bulk-status", s.handleBulkStatus)
 	api.GET("/jobs/:id", s.handleGetJob)
+	api.PUT("/jobs/:id/application", s.handleUpsertApplication)
+	api.PATCH("/jobs/:id/application", s.handleUpsertApplication)
 	api.PATCH("/jobs/:id/status", s.handleUpdateStatus)
 	api.POST("/jobs/:id/notes", s.handleAddNote)
 	api.GET("/pipeline", s.handlePipeline)
@@ -329,6 +331,19 @@ type RelatedGroupView struct {
 	Open  []RelatedJobView `json:"open"`
 }
 
+type ApplicationView struct {
+	ApplyURL    *string                `json:"applyUrl"`
+	ATSType     *string                `json:"atsType"`
+	EmailAlias  *string                `json:"emailAlias"`
+	SalaryAsk   *string                `json:"salaryAsk"`
+	CVVariant   *string                `json:"cvVariant"`
+	CoverLetter *string                `json:"coverLetter"`
+	Notes       *string                `json:"notes"`
+	Answers     []model.ResolvedAnswer `json:"answers"`
+	AnswersRaw  map[string]any         `json:"answersRaw,omitempty"`
+	UpdatedAt   string                 `json:"updatedAt"`
+}
+
 type JobDetailView struct {
 	JobListView
 	Description *string             `json:"description"`
@@ -339,6 +354,7 @@ type JobDetailView struct {
 	Events      []EventView         `json:"events"`
 	Sightings   []SightingView      `json:"sightings"`
 	Emails      []InboxItemView     `json:"emails"`
+	Application *ApplicationView    `json:"application"`
 	Related     RelatedGroupView    `json:"related"`
 }
 
@@ -521,6 +537,29 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 	if err != nil {
 		return nil, err
 	}
+	var appView *ApplicationView
+	if d.Application != nil {
+		resolved, rawAns := model.ResolveApplicationAnswers(d.Application.FormSchemaJSON, d.Application.AnswersJSON)
+		if resolved == nil {
+			resolved = []model.ResolvedAnswer{}
+		}
+		var safeApplyURL *string
+		if d.Application.ApplyURL != nil {
+			safeApplyURL = strPtrIfNotEmpty(normalize.SafeHTTPURL(*d.Application.ApplyURL))
+		}
+		appView = &ApplicationView{
+			ApplyURL:    safeApplyURL,
+			ATSType:     d.Application.ATSType,
+			EmailAlias:  d.Application.EmailAlias,
+			SalaryAsk:   d.Application.SalaryAsk,
+			CVVariant:   d.Application.CVVariant,
+			CoverLetter: d.Application.CoverLetter,
+			Notes:       d.Application.Notes,
+			Answers:     resolved,
+			AnswersRaw:  rawAns,
+			UpdatedAt:   s.formatDateTime(d.Application.UpdatedAt),
+		}
+	}
 	return &JobDetailView{
 		JobListView: baseSlice[0],
 		Description: d.Description,
@@ -531,6 +570,7 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 		Events:      evViews,
 		Sightings:   sgViews,
 		Emails:      s.toInboxViews(jobEmails),
+		Application: appView,
 		Related:     RelatedGroupView{Prior: mapRel(prior), Open: mapRel(open)},
 	}, nil
 }
@@ -767,6 +807,67 @@ func (s *Server) handleGetJob(c *echo.Context) error {
 	}
 	if detail == nil {
 		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+	}
+	return c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) handleUpsertApplication(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	body, err := readJSONMap(c.Request())
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
+	}
+	var patch store.ApplicationPatch
+	optStr := func(key string, maxLen int) *string {
+		raw, exists := body[key]
+		if !exists {
+			return nil
+		}
+		if raw == nil {
+			empty := ""
+			return &empty
+		}
+		v, ok := raw.(string)
+		if !ok {
+			return nil
+		}
+		v = normalize.TruncateRunes(v, maxLen)
+		return &v
+	}
+	if u := optStr("applyUrl", 2000); u != nil {
+		if *u != "" && normalize.SafeHTTPURL(*u) == "" {
+			return echo.NewHTTPError(http.StatusBadRequest, "applyUrl must be an http(s) URL")
+		}
+		patch.ApplyURL = u
+	}
+	patch.ATSType = optStr("atsType", 64)
+	patch.EmailAlias = optStr("emailAlias", 200)
+	patch.SalaryAsk = optStr("salaryAsk", 200)
+	patch.CVVariant = optStr("cvVariant", 200)
+	patch.CoverLetter = optStr("coverLetter", 50000)
+	patch.Notes = optStr("notes", 20000)
+	if rawAns, exists := body["answers"]; exists && rawAns != nil {
+		if m, ok := rawAns.(map[string]any); ok {
+			patch.Answers = m
+		} else {
+			return echo.NewHTTPError(http.StatusBadRequest, "answers must be a JSON object")
+		}
+	}
+	if rep, ok := body["replaceAnswers"].(bool); ok {
+		patch.ReplaceAnswers = rep
+	}
+	if _, err := s.store.UpsertApplication(id, patch); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+		}
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	detail, err := s.buildDetailView(id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	return c.JSON(http.StatusOK, detail)
 }

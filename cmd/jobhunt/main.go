@@ -56,6 +56,9 @@ CRM & Web UI
   applied <id> [<id> ...] [--note "..."]
   status <id> <status> [--note "..."]    statuses: new, skipped, shortlisted, applied, interviewing, offer, rejected, ghosted, withdrawn, closed
   note <id> <text...>
+  app show <id> [--json]
+  app set <id> [--apply-url U] [--ats T] [--email E] [--salary S] [--cv C] [--notes N] [--cover-letter-file F] [--answers-json F|-] [--schema-json F|-] [--answer K=V]
+  app list [--json]
   stats [--json]
 
 Inbox
@@ -156,6 +159,8 @@ func run(args []string) error {
 		return cmdStatus(st, rest)
 	case "note":
 		return cmdNote(st, rest)
+	case "app":
+		return cmdApp(st, rest)
 	case "stats":
 		return cmdStats(st, rest)
 	case "inbox":
@@ -544,6 +549,10 @@ func cmdShow(st *store.Store, args []string) error {
 	if d.Triage != nil {
 		printJSON(d.Triage)
 	}
+	if d.Application != nil {
+		fmt.Println("\n--- Application Record ---")
+		printApplicationRecord(d.Application)
+	}
 	for i := len(d.Events) - 1; i >= 0; i-- {
 		e := d.Events[i]
 		ts := e.At
@@ -650,6 +659,240 @@ func cmdNote(st *store.Store, args []string) error {
 	}
 	fmt.Println("noted")
 	return nil
+}
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ", ") }
+func (s *stringListFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func readFileOrStdin(path string) ([]byte, error) {
+	if path == "-" {
+		return io.ReadAll(io.LimitReader(os.Stdin, 16<<20))
+	}
+	return os.ReadFile(path)
+}
+
+func printApplicationRecord(a *model.ApplicationRecord) {
+	if a == nil {
+		fmt.Println("(none)")
+		return
+	}
+	if a.ApplyURL != nil {
+		fmt.Printf("apply_url:   %s\n", *a.ApplyURL)
+	}
+	if a.ATSType != nil {
+		fmt.Printf("ats_type:    %s\n", *a.ATSType)
+	}
+	if a.EmailAlias != nil {
+		fmt.Printf("email_alias: %s\n", *a.EmailAlias)
+	}
+	if a.SalaryAsk != nil {
+		fmt.Printf("salary_ask:  %s\n", *a.SalaryAsk)
+	}
+	if a.CVVariant != nil {
+		fmt.Printf("cv_variant:  %s\n", *a.CVVariant)
+	}
+	if a.Notes != nil {
+		fmt.Printf("notes:\n%s\n", *a.Notes)
+	}
+	if resolved, _ := model.ResolveApplicationAnswers(a.FormSchemaJSON, a.AnswersJSON); len(resolved) > 0 {
+		fmt.Println("answers:")
+		for _, item := range resolved {
+			fmt.Printf("  - %s: %v\n", item.Question, item.Value)
+		}
+	}
+	if a.CoverLetter != nil {
+		fmt.Printf("cover_letter: (%d chars)\n", len([]rune(*a.CoverLetter)))
+	}
+}
+
+func cmdApp(st *store.Store, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: jobhunt app <show|set|list> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("app list", flag.ContinueOnError)
+		limit := fs.Int("limit", 200, "max rows")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		apps, err := st.ListApplications(*limit)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(apps)
+			return nil
+		}
+		if len(apps) == 0 {
+			fmt.Println("(none)")
+			return nil
+		}
+		for _, a := range apps {
+			sal := ""
+			if a.SalaryAsk != nil {
+				sal = *a.SalaryAsk
+			}
+			ats := ""
+			if a.ATSType != nil {
+				ats = *a.ATSType
+			}
+			resolved, _ := model.ResolveApplicationAnswers(a.FormSchemaJSON, a.AnswersJSON)
+			fmt.Printf("  #%d  ats=%-10s  answers=%d  salary=%q  updated=%s\n", a.JobID, ats, len(resolved), sal, a.UpdatedAt[:min(16, len(a.UpdatedAt))])
+		}
+		return nil
+
+	case "show":
+		fs := flag.NewFlagSet("app show", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: jobhunt app show <id> [--json]")
+		}
+		id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid job id %q", fs.Arg(0))
+		}
+		a, err := st.GetApplication(id)
+		if err != nil {
+			return err
+		}
+		if a == nil {
+			return fmt.Errorf("no application record for job #%d", id)
+		}
+		if *asJSON {
+			printJSON(a)
+			return nil
+		}
+		printApplicationRecord(a)
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("app set", flag.ContinueOnError)
+		applyURL := fs.String("apply-url", "", "direct employer application URL")
+		atsType := fs.String("ats", "", "ATS type (ashby, greenhouse, lever, recruitee, teamtailor, workable, direct)")
+		emailAlias := fs.String("email", "", "per-company email alias used")
+		salaryAsk := fs.String("salary", "", "prepared or submitted compensation ask")
+		cvVariant := fs.String("cv", "", "CV file or variant used")
+		coverLetter := fs.String("cover-letter", "", "cover letter text")
+		coverLetterFile := fs.String("cover-letter-file", "", "read cover letter from file or '-'")
+		notes := fs.String("notes", "", "prep or submission notes")
+		answersFile := fs.String("answers-json", "", "merge answers JSON object from file or '-'")
+		replaceAnswers := fs.Bool("replace-answers", false, "replace existing answers instead of merging")
+		schemaFile := fs.String("schema-json", "", "store form schema JSON from file or '-'")
+		var answerPairs stringListFlag
+		fs.Var(&answerPairs, "answer", "set a single answer as key=value (repeatable)")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: jobhunt app set <id> [flags]")
+		}
+		id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid job id %q", fs.Arg(0))
+		}
+		setFlags := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+		var patch store.ApplicationPatch
+		if setFlags["apply-url"] {
+			patch.ApplyURL = applyURL
+		}
+		if setFlags["ats"] {
+			patch.ATSType = atsType
+		}
+		if setFlags["email"] {
+			patch.EmailAlias = emailAlias
+		}
+		if setFlags["salary"] {
+			patch.SalaryAsk = salaryAsk
+		}
+		if setFlags["cv"] {
+			patch.CVVariant = cvVariant
+		}
+		if setFlags["notes"] {
+			patch.Notes = notes
+		}
+		if setFlags["cover-letter"] {
+			patch.CoverLetter = coverLetter
+		}
+		if setFlags["cover-letter-file"] {
+			b, err := readFileOrStdin(*coverLetterFile)
+			if err != nil {
+				return err
+			}
+			s := string(b)
+			patch.CoverLetter = &s
+		}
+		if setFlags["schema-json"] {
+			b, err := readFileOrStdin(*schemaFile)
+			if err != nil {
+				return err
+			}
+			var tmp any
+			if err := json.Unmarshal(b, &tmp); err != nil {
+				return fmt.Errorf("invalid schema JSON: %w", err)
+			}
+			s := strings.TrimSpace(string(b))
+			patch.FormSchemaJSON = &s
+		}
+		if setFlags["answers-json"] || len(answerPairs) > 0 {
+			ans := make(map[string]any)
+			if setFlags["answers-json"] {
+				b, err := readFileOrStdin(*answersFile)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal(b, &ans); err != nil {
+					return fmt.Errorf("invalid answers JSON object: %w", err)
+				}
+			}
+			for _, pair := range answerPairs {
+				eq := strings.IndexByte(pair, '=')
+				if eq <= 0 {
+					return fmt.Errorf("invalid --answer %q (expected key=value)", pair)
+				}
+				k := strings.TrimSpace(pair[:eq])
+				v := pair[eq+1:]
+				if v == "true" {
+					ans[k] = true
+				} else if v == "false" {
+					ans[k] = false
+				} else {
+					ans[k] = v
+				}
+			}
+			patch.Answers = ans
+			patch.ReplaceAnswers = *replaceAnswers
+		}
+
+		rec, err := st.UpsertApplication(id, patch)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			printJSON(rec)
+			return nil
+		}
+		fmt.Printf("saved application record for #%d\n", id)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown app subcommand %q (use show, set, or list)", sub)
+	}
 }
 
 func cmdStats(st *store.Store, args []string) error {

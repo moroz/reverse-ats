@@ -101,6 +101,20 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 );
 CREATE INDEX IF NOT EXISTS inbox_items_state ON inbox_items(action_state, received_at DESC);
 CREATE INDEX IF NOT EXISTS inbox_items_job ON inbox_items(job_id, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS applications (
+  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  apply_url TEXT,
+  ats_type TEXT,
+  email_alias TEXT,
+  salary_ask TEXT,
+  cv_variant TEXT,
+  form_schema_json TEXT,
+  answers_json TEXT,
+  cover_letter TEXT,
+  notes TEXT,
+  updated_at TEXT NOT NULL
+);
 `
 
 type Backend string
@@ -889,12 +903,167 @@ func (s *Store) GetJobDetail(id int64) (*model.JobDetail, error) {
 		return nil, err
 	}
 
+	appRec, err := s.GetApplication(id)
+	if err != nil {
+		return nil, err
+	}
+
 	return &model.JobDetail{
-		JobRow:    *job,
-		Triage:    ParseTriageJSON(job.TriageJSON),
-		Events:    events,
-		Sightings: sightings,
+		JobRow:      *job,
+		Triage:      ParseTriageJSON(job.TriageJSON),
+		Events:      events,
+		Sightings:   sightings,
+		Application: appRec,
 	}, nil
+}
+
+type ApplicationPatch struct {
+	ApplyURL       *string
+	ATSType        *string
+	EmailAlias     *string
+	SalaryAsk      *string
+	CVVariant      *string
+	FormSchemaJSON *string
+	Answers        map[string]any
+	ReplaceAnswers bool
+	CoverLetter    *string
+	Notes          *string
+}
+
+func scanApplicationRow(sc rowScanner) (model.ApplicationRecord, error) {
+	var a model.ApplicationRecord
+	err := sc.Scan(
+		&a.JobID, &a.ApplyURL, &a.ATSType, &a.EmailAlias, &a.SalaryAsk,
+		&a.CVVariant, &a.FormSchemaJSON, &a.AnswersJSON, &a.CoverLetter, &a.Notes, &a.UpdatedAt,
+	)
+	return a, err
+}
+
+const applicationSelectCols = `job_id, apply_url, ats_type, email_alias, salary_ask, cv_variant, form_schema_json, answers_json, cover_letter, notes, updated_at`
+
+func (s *Store) GetApplication(jobID int64) (*model.ApplicationRecord, error) {
+	row := s.DB.QueryRow("SELECT "+applicationSelectCols+" FROM applications WHERE job_id = ?", jobID)
+	a, err := scanApplicationRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+func (s *Store) ListApplications(limit int) ([]model.ApplicationRecord, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 200
+	}
+	rows, err := s.DB.Query("SELECT "+applicationSelectCols+" FROM applications ORDER BY updated_at DESC, job_id DESC LIMIT ?", limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.ApplicationRecord{}
+	for rows.Next() {
+		a, err := scanApplicationRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertApplication(jobID int64, p ApplicationPatch) (*model.ApplicationRecord, error) {
+	now := NowISO()
+	err := s.WithTx(func(tx *sql.Tx) error {
+		var exists int
+		if err := tx.QueryRow("SELECT 1 FROM jobs WHERE id = ?", jobID).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: #%d", ErrNotFound, jobID)
+		} else if err != nil {
+			return err
+		}
+
+		var cur model.ApplicationRecord
+		row := tx.QueryRow("SELECT "+applicationSelectCols+" FROM applications WHERE job_id = ?", jobID)
+		existing, err := scanApplicationRow(row)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err == nil {
+			cur = existing
+		}
+		cur.JobID = jobID
+		cur.UpdatedAt = now
+
+		applyOpt := func(dst **string, src *string) {
+			if src == nil {
+				return
+			}
+			v := strings.TrimSpace(*src)
+			if v == "" {
+				*dst = nil
+			} else {
+				*dst = &v
+			}
+		}
+		applyOpt(&cur.ApplyURL, p.ApplyURL)
+		applyOpt(&cur.ATSType, p.ATSType)
+		applyOpt(&cur.EmailAlias, p.EmailAlias)
+		applyOpt(&cur.SalaryAsk, p.SalaryAsk)
+		applyOpt(&cur.CVVariant, p.CVVariant)
+		applyOpt(&cur.FormSchemaJSON, p.FormSchemaJSON)
+		applyOpt(&cur.CoverLetter, p.CoverLetter)
+		applyOpt(&cur.Notes, p.Notes)
+
+		if p.Answers != nil {
+			merged := make(map[string]any)
+			if !p.ReplaceAnswers && cur.AnswersJSON != nil && strings.TrimSpace(*cur.AnswersJSON) != "" {
+				_ = json.Unmarshal([]byte(*cur.AnswersJSON), &merged)
+			}
+			for k, v := range p.Answers {
+				if v == nil {
+					delete(merged, k)
+				} else {
+					merged[k] = v
+				}
+			}
+			if len(merged) == 0 {
+				cur.AnswersJSON = nil
+			} else {
+				b, err := json.Marshal(merged)
+				if err != nil {
+					return err
+				}
+				sVal := string(b)
+				cur.AnswersJSON = &sVal
+			}
+		}
+
+		_, err = tx.Exec(
+			`INSERT INTO applications (
+			   job_id, apply_url, ats_type, email_alias, salary_ask, cv_variant,
+			   form_schema_json, answers_json, cover_letter, notes, updated_at
+			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(job_id) DO UPDATE SET
+			   apply_url = excluded.apply_url,
+			   ats_type = excluded.ats_type,
+			   email_alias = excluded.email_alias,
+			   salary_ask = excluded.salary_ask,
+			   cv_variant = excluded.cv_variant,
+			   form_schema_json = excluded.form_schema_json,
+			   answers_json = excluded.answers_json,
+			   cover_letter = excluded.cover_letter,
+			   notes = excluded.notes,
+			   updated_at = excluded.updated_at`,
+			cur.JobID, cur.ApplyURL, cur.ATSType, cur.EmailAlias, cur.SalaryAsk, cur.CVVariant,
+			cur.FormSchemaJSON, cur.AnswersJSON, cur.CoverLetter, cur.Notes, cur.UpdatedAt,
+		)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetApplication(jobID)
 }
 
 func (s *Store) GetStats() (model.PipelineStats, error) {

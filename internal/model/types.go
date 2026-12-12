@@ -1,8 +1,11 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"sort"
+	"strings"
 )
 
 type RemoteMode string
@@ -229,11 +232,26 @@ type Sighting struct {
 	SeenAt     string  `json:"seen_at"`
 }
 
+type ApplicationRecord struct {
+	JobID          int64   `json:"job_id"`
+	ApplyURL       *string `json:"apply_url,omitempty"`
+	ATSType        *string `json:"ats_type,omitempty"`
+	EmailAlias     *string `json:"email_alias,omitempty"`
+	SalaryAsk      *string `json:"salary_ask,omitempty"`
+	CVVariant      *string `json:"cv_variant,omitempty"`
+	FormSchemaJSON *string `json:"form_schema_json,omitempty"`
+	AnswersJSON    *string `json:"answers_json,omitempty"`
+	CoverLetter    *string `json:"cover_letter,omitempty"`
+	Notes          *string `json:"notes,omitempty"`
+	UpdatedAt      string  `json:"updated_at"`
+}
+
 type JobDetail struct {
 	JobRow
-	Triage    *TriageResult `json:"triage"`
-	Events    []JobEvent    `json:"events"`
-	Sightings []Sighting    `json:"sightings"`
+	Triage      *TriageResult      `json:"triage"`
+	Events      []JobEvent         `json:"events"`
+	Sightings   []Sighting         `json:"sightings"`
+	Application *ApplicationRecord `json:"application,omitempty"`
 }
 
 type RelatedJob struct {
@@ -278,6 +296,107 @@ type InboxItem struct {
 	ActionState string  `json:"actionState"`          // open | done | dismissed
 	CreatedAt   string  `json:"createdAt"`
 	ResolvedAt  *string `json:"resolvedAt"`
+}
+
+type ResolvedAnswer struct {
+	Key      string `json:"key"`
+	Question string `json:"question"`
+	Value    any    `json:"value"`
+}
+
+// ResolveApplicationAnswers maps answers_json entries to human-readable questions using form_schema_json
+// when available (supports Ashby sections, flat fields arrays, or direct key->question maps).
+func ResolveApplicationAnswers(schemaJSON, answersJSON *string) ([]ResolvedAnswer, map[string]any) {
+	if answersJSON == nil || strings.TrimSpace(*answersJSON) == "" {
+		return nil, nil
+	}
+	var rawAnswers map[string]any
+	if err := json.Unmarshal([]byte(*answersJSON), &rawAnswers); err != nil || len(rawAnswers) == 0 {
+		return nil, nil
+	}
+	titles := make(map[string]string)
+	order := make(map[string]int)
+	seq := 0
+	recordField := func(path, title string) {
+		path = strings.TrimSpace(path)
+		title = strings.TrimSpace(title)
+		if path == "" {
+			return
+		}
+		if _, seen := order[path]; !seen {
+			order[path] = seq
+			seq++
+		}
+		if title != "" {
+			titles[path] = title
+		}
+	}
+	if schemaJSON != nil && strings.TrimSpace(*schemaJSON) != "" {
+		var raw any
+		if err := json.Unmarshal([]byte(*schemaJSON), &raw); err == nil {
+			var walk func(v any)
+			walk = func(v any) {
+				switch node := v.(type) {
+				case map[string]any:
+					if f, ok := node["field"].(map[string]any); ok {
+						p, _ := f["path"].(string)
+						t, _ := f["title"].(string)
+						recordField(p, t)
+					}
+					if p, ok := node["path"].(string); ok {
+						t, _ := node["title"].(string)
+						if t == "" {
+							t, _ = node["label"].(string)
+						}
+						recordField(p, t)
+					}
+					if id, ok := node["id"].(string); ok {
+						if t, ok := node["label"].(string); ok && t != "" {
+							recordField(id, t)
+						} else if t, ok := node["title"].(string); ok && t != "" {
+							recordField(id, t)
+						}
+					}
+					for _, key := range []string{"sections", "fieldEntries", "fields", "questions", "applicationForm"} {
+						if child, exists := node[key]; exists {
+							walk(child)
+						}
+					}
+				case []any:
+					for _, item := range node {
+						walk(item)
+					}
+				}
+			}
+			walk(raw)
+		}
+	}
+
+	keys := make([]string, 0, len(rawAnswers))
+	for k := range rawAnswers {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		oi, okI := order[keys[i]]
+		oj, okJ := order[keys[j]]
+		if okI && okJ && oi != oj {
+			return oi < oj
+		}
+		if okI != okJ {
+			return okI
+		}
+		return keys[i] < keys[j]
+	})
+
+	resolved := make([]ResolvedAnswer, 0, len(keys))
+	for _, k := range keys {
+		q := titles[k]
+		if q == "" {
+			q = k
+		}
+		resolved = append(resolved, ResolvedAnswer{Key: k, Question: q, Value: rawAnswers[k]})
+	}
+	return resolved, rawAnswers
 }
 
 func FormatSalary(min, max *float64, currency, period *string) string {
