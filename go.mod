@@ -3,6 +3,7 @@ module github.com/moroz/reverse-ats
 go 1.26.0
 
 require (
+	github.com/BurntSushi/toml v1.6.0
 	github.com/labstack/echo/v5 v5.4.7
 	golang.org/x/crypto v0.55.0
 	golang.org/x/text v0.45.0

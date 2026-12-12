@@ -35,8 +35,8 @@ A single-binary, local-first **reverse ATS** written in Go with an embedded Reac
 jobhunt init
 
 # 2. Edit your profile & LLM settings
-$EDITOR config/profile.jsonc
-$EDITOR config/llm.jsonc
+$EDITOR config/profile.toml
+$EDITOR config/llm.toml
 $EDITOR ~/.config/jobhunt/secrets.env   # chmod 600, outside your workspace
 
 # 3. Feed offers in (JSONL files in data/raw/, explicit paths, or stdin)
@@ -52,13 +52,13 @@ jobhunt crm                             # http://127.0.0.1:4321
 ## Commands
 
 ### Pipeline
-- `jobhunt init` — creates `config/*.jsonc`, `prompts/triage.md`, `schemas/job.schema.json`, `data/raw/`, `~/.config/jobhunt/secrets.env` (`0600`), and initializes the database.
+- `jobhunt init` — creates `config/*.toml`, `prompts/triage.md`, `schemas/job.schema.json`, `data/raw/`, `~/.config/jobhunt/secrets.env` (`0600`), and initializes the database.
 - `jobhunt run [--limit N] [--no-mark]` — runs `ingest → prefilter → triage → shortlist`.
 - `jobhunt ingest [file.jsonl | - ...]` — validates, normalizes, and deduplicates JSONL postings (moving files from `data/raw/` to `data/raw/ingested/`).
 - `jobhunt dedup` — re-runs fuzzy duplicate merging across the full database.
-- `jobhunt prefilter [--all]` — applies deterministic hard rules from `config/profile.jsonc`.
+- `jobhunt prefilter [--all]` — applies deterministic hard rules from `config/profile.toml`.
 - `jobhunt triage [--limit N]` — scores passing postings using `anthropic`, `openai` (any OpenAI-compatible API including Ollama/LM Studio/OpenRouter), or `command` (any CLI reading stdin).
-- `jobhunt triage export [--limit N]` / `jobhunt triage import <results.json>` — file-based batch scoring for `"provider": "agent"`.
+- `jobhunt triage export [--limit N]` / `jobhunt triage import <results.json>` — file-based batch scoring for `provider = "agent"`.
 - `jobhunt shortlist [--n N] [--no-mark]` — exports the top N scored roles to `data/shortlist.md`.
 
 ### CRM & Web UI
@@ -80,7 +80,7 @@ jobhunt crm                             # http://127.0.0.1:4321
   - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` like `company@example.dev` or `plusAddress` like `alice+company@gmail.com` is configured). Unrelated emails never have their subject or body fetched, logged, or stored.
   - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only.
   - Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
-  - **Archiving handled outcomes (`archiveHandled: true` in `config/inbox.jsonc` or `--archive`):** moves high-confidence application confirmations (`received`) and rejections (`rejected`) out of `INBOX` into `Archive` (via JMAP `Email/set` patch or IMAP `UID MOVE` / `COPY+EXPUNGE`), without ever deleting mail, marking mail read, or touching interview invites (`next_step`) or unrelated messages. Pass `--no-archive` (or set `"archiveHandled": false`) for strictly read-only mode (`EXAMINE` / no `Email/set`).
+  - **Archiving handled outcomes (`archiveHandled = true` in `config/inbox.toml` or `--archive`):** moves high-confidence application confirmations (`received`) and rejections (`rejected`) out of `INBOX` into `Archive` (via JMAP `Email/set` patch or IMAP `UID MOVE` / `COPY+EXPUNGE`), without ever deleting mail, marking mail read, or touching interview invites (`next_step`) or unrelated messages. Pass `--no-archive` (or set `archiveHandled = false`) for strictly read-only mode (`EXAMINE` / no `Email/set`).
   - Optional `--llm-verify` sends only matched, ambiguous emails after redacting emails, URLs, phone numbers, and IBANs.
 
 ## Database configuration

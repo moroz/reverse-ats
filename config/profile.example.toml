@@ -1,0 +1,42 @@
+# Who you are and what you want. Used by the prefilter (hard rules) and by triage (LLM rubric).
+# Be honest and specific: triage quality depends directly on this file.
+
+summary = "Senior full-stack developer, ~10 years. Strongest in Go, TypeScript/Node, and React; solid Postgres and cloud infra. Wants to build and ship real software on a high-trust engineering team."
+cvPath = "config/cv.md" # optional: plain-text/markdown CV, gives triage more context
+cvNamePrefix = "CV"     # optional: prefix for the CRM 'Copy CV filename' helper (e.g. "CV_Jane_Doe")
+
+targetTitles = ["Senior Full Stack Engineer", "Senior Software Engineer", "Senior Backend Engineer", "Staff Engineer", "Tech Lead"]
+
+# Hard rules (prefilter). Matched on whole words in the normalised title.
+requireTitleKeywords = ["engineer", "developer", "lead", "architect", "programmer"]
+excludeTitleKeywords = ["junior", "intern", "internship", "trainee", "graduate", "sales", "recruiter", "teacher"]
+excludeCompanies = [] # e.g. your current employer
+
+# Soft preferences (triage rubric).
+mustHave = ["Go or TypeScript in the main stack", "senior/staff level scope"]
+niceToHave = ["product company", "strong code review culture", "reasonable on-call"]
+dealbreakers = [
+  "gambling, crypto speculation, or ad-tech surveillance",
+  "unpaid take-home over 4 hours",
+]
+
+maxPostingAgeDays = 45
+autoSkipBelow = 35 # triage score under this (with verdict "skip") auto-moves to skipped
+shortlistSize = 20
+
+# Top-level settings must stay above the first [section].
+[location]
+cities = ["Amsterdam", "Utrecht"]
+onsiteCities = []
+acceptRemote = true
+acceptHybrid = true
+acceptOnsite = false
+excludeLocationKeywords = ["united states only", "us only"]
+
+[salary]
+minYearly = 75000
+currency = "EUR"
+rejectIfBelow = true
+
+[languages]
+rejectIfRequired = [] # e.g. ["dutch"] or ["german"] (also catches postings written in that language)

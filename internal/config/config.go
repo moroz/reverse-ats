@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -11,6 +10,8 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+
+	"github.com/BurntSushi/toml"
 )
 
 type Paths struct {
@@ -49,41 +50,41 @@ func ResolvePaths() Paths {
 }
 
 type LocationConfig struct {
-	Cities                  []string `json:"cities"`
-	OnsiteCities            []string `json:"onsiteCities,omitempty"`
-	AcceptRemote            bool     `json:"acceptRemote"`
-	AcceptHybrid            bool     `json:"acceptHybrid"`
-	AcceptOnsite            bool     `json:"acceptOnsite"`
-	ExcludeLocationKeywords []string `json:"excludeLocationKeywords,omitempty"`
+	Cities                  []string `toml:"cities"`
+	OnsiteCities            []string `toml:"onsiteCities"`
+	AcceptRemote            bool     `toml:"acceptRemote"`
+	AcceptHybrid            bool     `toml:"acceptHybrid"`
+	AcceptOnsite            bool     `toml:"acceptOnsite"`
+	ExcludeLocationKeywords []string `toml:"excludeLocationKeywords"`
 }
 
 type SalaryConfig struct {
-	MinYearly     float64 `json:"minYearly,omitempty"`
-	Currency      string  `json:"currency,omitempty"`
-	RejectIfBelow *bool   `json:"rejectIfBelow,omitempty"`
+	MinYearly     float64 `toml:"minYearly"`
+	Currency      string  `toml:"currency"`
+	RejectIfBelow *bool   `toml:"rejectIfBelow"`
 }
 
 type LanguageConfig struct {
-	RejectIfRequired []string `json:"rejectIfRequired,omitempty"`
+	RejectIfRequired []string `toml:"rejectIfRequired"`
 }
 
 type Profile struct {
-	Summary              string          `json:"summary"`
-	CVPath               string          `json:"cvPath,omitempty"`
-	CVNamePrefix         string          `json:"cvNamePrefix,omitempty"`
-	TargetTitles         []string        `json:"targetTitles"`
-	RequireTitleKeywords []string        `json:"requireTitleKeywords,omitempty"`
-	ExcludeTitleKeywords []string        `json:"excludeTitleKeywords,omitempty"`
-	ExcludeCompanies     []string        `json:"excludeCompanies,omitempty"`
-	MustHave             []string        `json:"mustHave,omitempty"`
-	NiceToHave           []string        `json:"niceToHave,omitempty"`
-	Dealbreakers         []string        `json:"dealbreakers,omitempty"`
-	Location             LocationConfig  `json:"location"`
-	Salary               *SalaryConfig   `json:"salary,omitempty"`
-	Languages            *LanguageConfig `json:"languages,omitempty"`
-	MaxPostingAgeDays    int             `json:"maxPostingAgeDays,omitempty"`
-	AutoSkipBelow        *int            `json:"autoSkipBelow,omitempty"`
-	ShortlistSize        int             `json:"shortlistSize,omitempty"`
+	Summary              string          `toml:"summary"`
+	CVPath               string          `toml:"cvPath"`
+	CVNamePrefix         string          `toml:"cvNamePrefix"`
+	TargetTitles         []string        `toml:"targetTitles"`
+	RequireTitleKeywords []string        `toml:"requireTitleKeywords"`
+	ExcludeTitleKeywords []string        `toml:"excludeTitleKeywords"`
+	ExcludeCompanies     []string        `toml:"excludeCompanies"`
+	MustHave             []string        `toml:"mustHave"`
+	NiceToHave           []string        `toml:"niceToHave"`
+	Dealbreakers         []string        `toml:"dealbreakers"`
+	Location             LocationConfig  `toml:"location"`
+	Salary               *SalaryConfig   `toml:"salary"`
+	Languages            *LanguageConfig `toml:"languages"`
+	MaxPostingAgeDays    int             `toml:"maxPostingAgeDays"`
+	AutoSkipBelow        *int            `toml:"autoSkipBelow"`
+	ShortlistSize        int             `toml:"shortlistSize"`
 }
 
 func (p Profile) EffectiveAutoSkipBelow() int {
@@ -111,135 +112,52 @@ func (p Profile) EffectiveCVPrefix() string {
 }
 
 type LLMConfig struct {
-	Provider            string   `json:"provider"` // anthropic | openai | command | agent
-	Model               string   `json:"model,omitempty"`
-	BaseURL             string   `json:"baseUrl,omitempty"`
-	APIKeyEnv           string   `json:"apiKeyEnv,omitempty"`
-	Command             []string `json:"command,omitempty"`
-	Concurrency         int      `json:"concurrency,omitempty"`
-	MaxDescriptionChars int      `json:"maxDescriptionChars,omitempty"`
-	TimeoutMs           int      `json:"timeoutMs,omitempty"`
+	Provider            string   `toml:"provider"` // anthropic | openai | command | agent
+	Model               string   `toml:"model"`
+	BaseURL             string   `toml:"baseUrl"`
+	APIKeyEnv           string   `toml:"apiKeyEnv"`
+	Command             []string `toml:"command"`
+	Concurrency         int      `toml:"concurrency"`
+	MaxDescriptionChars int      `toml:"maxDescriptionChars"`
+	TimeoutMs           int      `toml:"timeoutMs"`
 }
 
 type InboxConfig struct {
-	Provider         string            `json:"provider,omitempty"` // auto | jmap | imap
-	AliasDomain      string            `json:"aliasDomain,omitempty"`
-	AliasDomains     []string          `json:"aliasDomains,omitempty"`
-	PlusAddress      string            `json:"plusAddress,omitempty"`
-	PlusAddresses    []string          `json:"plusAddresses,omitempty"`
-	Aliases          map[string]string `json:"aliases,omitempty"`
-	Mailboxes        []string          `json:"mailboxes,omitempty"`
-	JMAPSessionURL   string            `json:"jmapSessionUrl,omitempty"`
-	AutoInterviewing bool              `json:"autoInterviewing,omitempty"`
-	ArchiveHandled   bool              `json:"archiveHandled,omitempty"`
-	ArchiveMailbox   string            `json:"archiveMailbox,omitempty"`
-	StoreEmails      *bool             `json:"storeEmails,omitempty"`
+	Provider         string            `toml:"provider"` // auto | jmap | imap
+	AliasDomain      string            `toml:"aliasDomain"`
+	AliasDomains     []string          `toml:"aliasDomains"`
+	PlusAddress      string            `toml:"plusAddress"`
+	PlusAddresses    []string          `toml:"plusAddresses"`
+	Aliases          map[string]string `toml:"aliases"`
+	Mailboxes        []string          `toml:"mailboxes"`
+	JMAPSessionURL   string            `toml:"jmapSessionUrl"`
+	AutoInterviewing bool              `toml:"autoInterviewing"`
+	ArchiveHandled   bool              `toml:"archiveHandled"`
+	ArchiveMailbox   string            `toml:"archiveMailbox"`
+	StoreEmails      *bool             `toml:"storeEmails"`
 }
 
-var trailingCommaRE = regexp.MustCompile(`,(\s*[}\]])`)
-
-// StripJSONC strips // line comments, /* block comments */, and trailing commas while preserving strings.
-func StripJSONC(input string) string {
-	var b strings.Builder
-	b.Grow(len(input))
-	inStr := false
-	for i := 0; i < len(input); i++ {
-		c := input[i]
-		var next byte
-		if i+1 < len(input) {
-			next = input[i+1]
-		}
-		if inStr {
-			b.WriteByte(c)
-			if c == '\\' && i+1 < len(input) {
-				b.WriteByte(next)
-				i++
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			b.WriteByte(c)
-			continue
-		}
-		if c == '/' && next == '/' {
-			for i < len(input) && input[i] != '\n' {
-				i++
-			}
-			if i < len(input) && input[i] == '\n' {
-				b.WriteByte('\n')
-			}
-			continue
-		}
-		if c == '/' && next == '*' {
-			i += 2
-			for i+1 < len(input) && !(input[i] == '*' && input[i+1] == '/') {
-				i++
-			}
-			i++ // skip '/'
-			continue
-		}
-		b.WriteByte(c)
-	}
-	// Strip trailing commas outside strings safely by rebuilding with awareness of string literals.
-	return stripTrailingCommasOutsideStrings(b.String())
-}
-
-func stripTrailingCommasOutsideStrings(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	inStr := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if inStr {
-			b.WriteByte(c)
-			if c == '\\' && i+1 < len(s) {
-				i++
-				b.WriteByte(s[i])
-			} else if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = true
-			b.WriteByte(c)
-			continue
-		}
-		if c == ',' {
-			j := i + 1
-			for j < len(s) && (s[j] == ' ' || s[j] == '\t' || s[j] == '\r' || s[j] == '\n') {
-				j++
-			}
-			if j < len(s) && (s[j] == '}' || s[j] == ']') {
-				continue
-			}
-		}
-		b.WriteByte(c)
-	}
-	_ = trailingCommaRE
-	return b.String()
-}
-
-func ParseJSONC(data []byte, dst any) error {
-	clean := StripJSONC(string(data))
-	return json.Unmarshal([]byte(clean), dst)
+// hasLegacyConfig reports whether a JSONC config from before the move to TOML is still around.
+func hasLegacyConfig(paths Paths, name string) bool {
+	_, err := os.Stat(filepath.Join(paths.ConfigDir, name+".jsonc"))
+	return err == nil
 }
 
 func LoadConfigFile[T any](paths Paths, name string) (T, error) {
 	var zero T
-	p := filepath.Join(paths.ConfigDir, name+".jsonc")
+	p := filepath.Join(paths.ConfigDir, name+".toml")
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return zero, fmt.Errorf("missing config/%s.jsonc — run \"jobhunt init\" and edit it", name)
+			if hasLegacyConfig(paths, name) {
+				return zero, fmt.Errorf("config/%s.jsonc is no longer read — convert it to config/%s.toml", name, name)
+			}
+			return zero, fmt.Errorf("missing config/%s.toml — run \"jobhunt init\" and edit it", name)
 		}
 		return zero, fmt.Errorf("read %s: %w", p, err)
 	}
 	var out T
-	if err := ParseJSONC(raw, &out); err != nil {
+	if err := toml.Unmarshal(raw, &out); err != nil {
 		return zero, fmt.Errorf("parse %s: %w", p, err)
 	}
 	return out, nil
@@ -262,8 +180,8 @@ func LoadLLM(paths Paths) (LLMConfig, error) {
 }
 
 func LoadInbox(paths Paths) (InboxConfig, error) {
-	p := filepath.Join(paths.ConfigDir, "inbox.jsonc")
-	if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) {
+	p := filepath.Join(paths.ConfigDir, "inbox.toml")
+	if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) && !hasLegacyConfig(paths, "inbox") {
 		return InboxConfig{}, nil
 	}
 	return LoadConfigFile[InboxConfig](paths, "inbox")

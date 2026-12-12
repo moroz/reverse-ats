@@ -5,8 +5,9 @@
 /jobhunt.exe
 
 # User config & runtime data (keep personal job search state out of git)
+/config/*.toml
 /config/*.jsonc
-!/config/*.example.jsonc
+!/config/*.example.toml
 /config/cv.md
 /data/
 

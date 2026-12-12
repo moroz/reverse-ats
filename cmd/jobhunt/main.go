@@ -36,12 +36,12 @@ var version = "0.1.0"
 const helpText = `jobhunt — local-first reverse ATS (single-binary Go CLI + web UI)
 
 Pipeline
-  init                              create config/*.jsonc, prompts/triage.md, data/, secrets.env, and DB
+  init                              create config/*.toml, prompts/triage.md, data/, secrets.env, and DB
   run [--limit N] [--no-mark]       ingest → prefilter → triage → shortlist
   ingest [file.jsonl | - ...]       ingest data/raw/*.jsonl, explicit files, or stdin ('-')
   dedup                             re-run fuzzy duplicate merge across the DB
-  prefilter [--all]                 deterministic hard rules from config/profile.jsonc
-  triage [--limit N]                LLM scoring using config/llm.jsonc
+  prefilter [--all]                 deterministic hard rules from config/profile.toml
+  triage [--limit N]                LLM scoring using config/llm.toml
   triage export [--limit N] [--json]   agent mode: write a batch file for an external agent to score
   triage import <results.json>      import scored JSON array from agent mode
   shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
@@ -211,13 +211,13 @@ func cmdInit() error {
 		return nil
 	}
 
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "profile.jsonc"), jobhunt.ProfileExampleJSONC, "config/profile.jsonc"); err != nil {
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "profile.toml"), jobhunt.ProfileExampleTOML, "config/profile.toml"); err != nil {
 		return err
 	}
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "llm.jsonc"), jobhunt.LLMExampleJSONC, "config/llm.jsonc"); err != nil {
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "llm.toml"), jobhunt.LLMExampleTOML, "config/llm.toml"); err != nil {
 		return err
 	}
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "inbox.jsonc"), jobhunt.InboxExampleJSONC, "config/inbox.jsonc"); err != nil {
+	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "inbox.toml"), jobhunt.InboxExampleTOML, "config/inbox.toml"); err != nil {
 		return err
 	}
 	if err := writeIfMissing(filepath.Join(paths.PromptDir, "triage.md"), []byte(jobhunt.DefaultTriagePrompt), "prompts/triage.md"); err != nil {
@@ -263,7 +263,7 @@ func cmdInit() error {
 			return err
 		}
 	}
-	fmt.Println("Ready. Edit config/profile.jsonc and config/llm.jsonc, drop JSONL files into data/raw/, then run: jobhunt run")
+	fmt.Println("Ready. Edit config/profile.toml and config/llm.toml, drop JSONL files into data/raw/, then run: jobhunt run")
 	return nil
 }
 
@@ -466,6 +466,28 @@ func cmdRun(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	return nil
 }
 
+// listJobs pages through the store, which caps a single query at listPageSize rows.
+func listJobs(st *store.Store, f store.ListJobsFilter, limit int) ([]model.JobRow, error) {
+	const listPageSize = 1000
+	if limit <= 0 {
+		return st.ListJobs(f)
+	}
+	rows := []model.JobRow{}
+	for len(rows) < limit {
+		f.Offset = len(rows)
+		f.Limit = min(limit-len(rows), listPageSize)
+		page, err := st.ListJobs(f)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, page...)
+		if len(page) < f.Limit {
+			break
+		}
+	}
+	return rows, nil
+}
+
 func cmdList(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	statusStr := fs.String("status", "", "comma-separated status filter")
@@ -486,13 +508,12 @@ func cmdList(st *store.Store, args []string) error {
 			}
 		}
 	}
-	rows, err := st.ListJobs(store.ListJobsFilter{
+	rows, err := listJobs(st, store.ListJobsFilter{
 		Statuses: statuses,
 		MinScore: *minScore,
 		Sort:     store.SortScore,
 		Dir:      store.DirDesc,
-		Limit:    *limit,
-	})
+	}, *limit)
 	if err != nil {
 		return err
 	}
