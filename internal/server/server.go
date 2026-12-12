@@ -1346,10 +1346,21 @@ func (s *Server) handleInboxScan(c *echo.Context) error {
 			}
 		}
 	}
+	var llmCfg *config.LLMConfig
+	if strings.EqualFold(strings.TrimSpace(cfg.TriageMode), "llm") {
+		if l, lErr := config.LoadLLM(s.opts.Paths); lErr == nil {
+			if strings.EqualFold(strings.TrimSpace(l.Provider), "agent") {
+				cfg.TriageMode = "agent"
+			} else {
+				llmCfg = &l
+			}
+		}
+	}
 	res, err := inbox.Scan(c.Request().Context(), s.store, inbox.ScanOptions{
 		InboxConfig: cfg,
 		SinceDays:   sinceDays,
 		DryRun:      dryRun,
+		LLM:         llmCfg,
 		Cipher:      s.mailCipher,
 	})
 	if err != nil {

@@ -1535,12 +1535,16 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		cfg.ArchiveMailbox = *archiveMailbox
 	}
 	var llmCfg *config.LLMConfig
-	if *llmVerify {
+	if *llmVerify || strings.EqualFold(strings.TrimSpace(cfg.TriageMode), "llm") {
 		l, err := config.LoadLLM(paths)
 		if err != nil {
 			return err
 		}
-		llmCfg = &l
+		if strings.EqualFold(strings.TrimSpace(l.Provider), "agent") {
+			cfg.TriageMode = "agent"
+		} else {
+			llmCfg = &l
+		}
 	}
 	res, err := inbox.Scan(ctx, st, inbox.ScanOptions{
 		InboxConfig: cfg,
@@ -1578,6 +1582,9 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	}
 	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s%s\n",
 		res.Scanned, hdrs, res.Provider, res.Related, actNote, archNote, bfNote, dryNote)
+	if res.PendingAgentReview > 0 {
+		fmt.Printf("  %d non-confirmation alias email(s) queued for agent triage — run: jobhunt inbox export\n", res.PendingAgentReview)
+	}
 	for _, m := range res.Matches {
 		d := m.ReceivedAt
 		if len(d) >= 10 {

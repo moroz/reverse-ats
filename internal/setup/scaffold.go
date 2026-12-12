@@ -479,6 +479,11 @@ func renderInboxTOML(opts Options) []byte {
 	fmt.Fprintf(&buf, "autoInterviewing = false\n")
 	fmt.Fprintf(&buf, "archiveHandled = true\n")
 	fmt.Fprintf(&buf, "archiveMailbox = \"Archive\"\n")
+	triageMode := "agent"
+	if p := strings.ToLower(strings.TrimSpace(opts.LLMProvider)); p == "anthropic" || p == "openai" || p == "command" {
+		triageMode = "llm"
+	}
+	fmt.Fprintf(&buf, "triageMode = %s # regex | llm | agent (simple confirmations auto-handled; all other alias mail verified)\n", tomlQuote(triageMode))
 	fmt.Fprintf(&buf, "# storeEmails = true  # encrypts matched emails at rest when JOBHUNT_SECRET_KEY_BASE is set\n")
 	return buf.Bytes()
 }

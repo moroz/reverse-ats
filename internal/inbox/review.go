@@ -129,6 +129,9 @@ func ExportAgentReview(
 			out.SkippedNonAlias++
 			continue
 		}
+		if state == "open" && (strings.HasPrefix(rec.Item.Evidence, "agent: ") || strings.HasPrefix(rec.Item.Evidence, "llm: ")) {
+			continue
+		}
 		email, err := cipher.OpenEmail(rec.Item.MessageHash, rec.EncryptedEmail)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt inbox item #%d: %w", rec.Item.ID, err)
@@ -246,7 +249,12 @@ func ImportAgentReview(st *store.Store, raw []byte, dryRun bool) (AgentImportRes
 			res.Errors = append(res.Errors, fmt.Sprintf("unknown inbox item id %d", v.ID))
 			continue
 		}
-		ev := normalize.TruncateRunes(strings.TrimSpace(v.Evidence), 120)
+		ev := normalize.TruncateRunes(strings.TrimSpace(v.Evidence), 112)
+		if ev != "" && !strings.HasPrefix(ev, "agent: ") && !strings.HasPrefix(ev, "llm: ") {
+			ev = "agent: " + ev
+		} else if ev == "" {
+			ev = "agent: verified"
+		}
 		c := Classification{Label: lbl, Confidence: conf, Evidence: ev}
 		nextState := "done"
 		if isActionable(c) {

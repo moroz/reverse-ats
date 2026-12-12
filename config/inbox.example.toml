@@ -29,6 +29,13 @@ autoInterviewing = false
 archiveHandled = true
 archiveMailbox = "Archive"
 
+# How to classify non-confirmation emails arriving at job-specific aliases:
+#   "regex" (default) — local regex rules only (pass --llm-verify for one-off LLM checks)
+#   "llm"             — verify every non-confirmation alias email with config/llm.toml
+#   "agent"           — auto-archive simple confirmations; queue all other alias mail for `jobhunt inbox export` / `import`
+# Non-alias emails are NEVER sent to an LLM or exported to an agent.
+triageMode = "regex"
+
 # Optional explicit alias local-part -> company name overrides for non-obvious slugs.
 # Keep this section last: top-level settings must stay above it.
 # [aliases]

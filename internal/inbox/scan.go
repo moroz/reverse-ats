@@ -46,15 +46,16 @@ type ScanOptions struct {
 }
 
 type ScanResult struct {
-	Scanned       int     `json:"scanned"`
-	Related       int     `json:"related"`
-	Backfilled    int     `json:"backfilled"`
-	Archived      int     `json:"archived"`
-	Actionable    int     `json:"actionable"`
-	StoredEmails  bool    `json:"storedEmails"`
-	Matches       []Match `json:"matches"`
-	Provider      string  `json:"provider"` // "imap" | "jmap"
-	AliasMatching bool    `json:"aliasMatching"`
+	Scanned            int     `json:"scanned"`
+	Related            int     `json:"related"`
+	Backfilled         int     `json:"backfilled"`
+	Archived           int     `json:"archived"`
+	Actionable         int     `json:"actionable"`
+	PendingAgentReview int     `json:"pendingAgentReview"`
+	StoredEmails       bool    `json:"storedEmails"`
+	Matches            []Match `json:"matches"`
+	Provider           string  `json:"provider"` // "imap" | "jmap"
+	AliasMatching      bool    `json:"aliasMatching"`
 }
 
 type ReclassifyResult struct {
@@ -118,7 +119,7 @@ func AppliedJobs(st *store.Store, sinceDays int) ([]AppliedJob, error) {
 func pendingFollowupJobs(st *store.Store, includeArchive, includeBackfill bool) ([]AppliedJob, error) {
 	var conds []string
 	if includeArchive {
-		conds = append(conds, `(ii.archived = 0 AND ii.confidence = 'high' AND ii.label IN ('received', 'rejected'))`)
+		conds = append(conds, `(ii.archived = 0 AND ii.action_state != 'open' AND ii.confidence = 'high' AND ii.label IN ('received', 'rejected'))`)
 	}
 	if includeBackfill {
 		conds = append(conds, `(ii.encrypted_email IS NULL OR COALESCE(ii.matched_via, '') = '')`)
@@ -335,6 +336,29 @@ func shouldArchive(c Classification) bool {
 	return c.Confidence == "high" && (c.Label == LabelReceived || c.Label == LabelRejected)
 }
 
+// isSimpleConfirmation reports whether regex classification identified an unambiguous
+// application receipt confirmation (the only class that skips LLM/agent triage).
+func isSimpleConfirmation(c Classification) bool {
+	return c.Label == LabelReceived && c.Confidence == "high"
+}
+
+func effectiveTriageMode(opts ScanOptions) string {
+	switch strings.ToLower(strings.TrimSpace(opts.TriageMode)) {
+	case "agent":
+		return "agent"
+	case "llm":
+		if opts.LLM != nil && strings.EqualFold(strings.TrimSpace(opts.LLM.Provider), "agent") {
+			return "agent"
+		}
+		return "llm"
+	default:
+		if opts.LLM != nil && !strings.EqualFold(strings.TrimSpace(opts.LLM.Provider), "agent") {
+			return "llm"
+		}
+		return "regex"
+	}
+}
+
 func isActionable(c Classification) bool {
 	// High-confidence confirmations and rejections are auto-handled; everything else
 	// (interview invites / next_step, ambiguous rejections, unrecognized employer replies)
@@ -372,14 +396,14 @@ func scanMailboxView(
 	opts ScanOptions,
 	cipher *mailcrypto.Cipher,
 	matches *[]Match,
-) (scanned int, related int, backfilled int, archivedCount int, actionableCount int, err error) {
+) (scanned int, related int, backfilled int, archivedCount int, actionableCount int, pendingAgentCount int, err error) {
 	ids, err := view.ListIDs(ctx, since)
 	if err != nil {
-		return 0, 0, 0, 0, 0, err
+		return 0, 0, 0, 0, 0, 0, err
 	}
 	scanned = len(ids)
 	if scanned == 0 {
-		return 0, 0, 0, 0, 0, nil
+		return 0, 0, 0, 0, 0, 0, nil
 	}
 
 	stage1Jobs := jobs
@@ -393,7 +417,7 @@ func scanMailboxView(
 	// Stage 1: routing headers only.
 	routing, err := view.FetchRouting(ctx, ids, includeRecipients)
 	if err != nil {
-		return scanned, 0, 0, 0, 0, err
+		return scanned, 0, 0, 0, 0, 0, err
 	}
 	type s1Entry struct {
 		hit        *Stage1Hit
@@ -418,13 +442,13 @@ func scanMailboxView(
 		}
 	}
 	if len(s1IDs) == 0 {
-		return scanned, 0, 0, 0, 0, nil
+		return scanned, 0, 0, 0, 0, 0, nil
 	}
 
 	// Stage 2: Subject, Date, Message-ID for Stage-1 hits only.
 	meta, err := view.FetchMetadata(ctx, s1IDs)
 	if err != nil {
-		return scanned, 0, 0, 0, 0, err
+		return scanned, 0, 0, 0, 0, 0, err
 	}
 	type bodyCandidate struct {
 		msg        stage2Msg
@@ -450,18 +474,18 @@ func scanMailboxView(
 		var seen int
 		if err := st.DB.QueryRow("SELECT 1 FROM inbox_seen WHERE message_hash = ?", hash).Scan(&seen); err == nil {
 			// Already seen: check for retroactive archiving (e.g. previously ingested with --no-archive
-			// or later reclassified to received/rejected) and optional encrypted_email backfill.
+			// or later verified via inbox import/reclassify) and optional encrypted_email backfill.
 			if !opts.DryRun && (opts.ArchiveHandled || cipher != nil) {
 				var itemID int64
-				var label, confidence, matchedVia string
+				var label, confidence, actionState, matchedVia string
 				var archived, hasBlob int
 				err := st.DB.QueryRow(
-					`SELECT id, label, confidence, archived, CASE WHEN encrypted_email IS NOT NULL THEN 1 ELSE 0 END, COALESCE(matched_via, '')
+					`SELECT id, label, confidence, action_state, archived, CASE WHEN encrypted_email IS NOT NULL THEN 1 ELSE 0 END, COALESCE(matched_via, '')
 					 FROM inbox_items WHERE message_hash = ?`,
 					hash,
-				).Scan(&itemID, &label, &confidence, &archived, &hasBlob, &matchedVia)
+				).Scan(&itemID, &label, &confidence, &actionState, &archived, &hasBlob, &matchedVia)
 				if err == nil {
-					if opts.ArchiveHandled && archived == 0 && shouldArchive(Classification{Label: Label(label), Confidence: confidence}) && view.CanArchive(m) {
+					if opts.ArchiveHandled && archived == 0 && actionState != "open" && shouldArchive(Classification{Label: Label(label), Confidence: confidence}) && view.CanArchive(m) {
 						toArchiveIDs = append(toArchiveIDs, m.ID)
 						archiveHashes[m.ID] = hash
 					}
@@ -484,7 +508,7 @@ func scanMailboxView(
 		needBodyIDs = append(needBodyIDs, m.ID)
 	}
 	if len(needBody) == 0 && len(toArchiveIDs) == 0 {
-		return scanned, 0, 0, 0, 0, nil
+		return scanned, 0, 0, 0, 0, 0, nil
 	}
 
 	// Stage 3: bodies (first 150 KB) of plausible application mail, classified locally.
@@ -492,7 +516,7 @@ func scanMailboxView(
 	if len(needBodyIDs) > 0 {
 		bodies, err = view.FetchBodies(ctx, needBodyIDs, 150000)
 		if err != nil {
-			return scanned, 0, 0, 0, 0, err
+			return scanned, 0, 0, 0, 0, 0, err
 		}
 	}
 
@@ -522,13 +546,13 @@ func scanMailboxView(
 			receivedAt := parseEmailDate(m.Date)
 			encBlob, sealErr := sealBlob(receivedAt)
 			if sealErr != nil {
-				return scanned, related, backfilled, archivedCount, actionableCount, sealErr
+				return scanned, related, backfilled, archivedCount, actionableCount, pendingAgentCount, sealErr
 			}
 			if _, err := st.DB.Exec(
 				"UPDATE inbox_items SET encrypted_email = ?, matched_via = ? WHERE id = ?",
 				encBlob, entry.hit.Kind, n.itemID,
 			); err != nil {
-				return scanned, related, backfilled, archivedCount, actionableCount, err
+				return scanned, related, backfilled, archivedCount, actionableCount, pendingAgentCount, err
 			}
 			backfilled++
 			continue
@@ -541,18 +565,33 @@ func scanMailboxView(
 		job := matchedJobs[0]
 		related++
 		c := Classify(m.Subject, body)
-		// LLM verification is strictly limited to emails arriving at job-specific alias addresses,
-		// and covers all actionable items (including high-confidence next_step) to eliminate false positives.
-		if opts.LLM != nil && entry.hit.Kind == "alias" && isActionable(c) {
-			if verified, vErr := llmVerify(ctx, *opts.LLM, job.Company, m.Subject, body); vErr == nil && verified != nil {
-				c = *verified
-			} else if vErr != nil {
-				slog.Warn("llm inbox verify failed", "company", job.Company, "err", vErr)
+		triageMode := effectiveTriageMode(opts)
+		deferredForReview := false
+
+		// LLM/agent triage is strictly restricted to emails arriving at job-specific alias
+		// addresses, and applies to every email EXCEPT simple high-confidence application confirmations.
+		if entry.hit.Kind == "alias" && !isSimpleConfirmation(c) {
+			switch triageMode {
+			case "llm":
+				if opts.LLM != nil {
+					if verified, vErr := llmVerify(ctx, *opts.LLM, job.Company, m.Subject, body); vErr == nil && verified != nil {
+						c = *verified
+					} else {
+						if vErr != nil {
+							slog.Warn("llm inbox verify failed; holding item open for review", "company", job.Company, "err", vErr)
+						}
+						deferredForReview = true
+					}
+				}
+			case "agent":
+				deferredForReview = true
+				pendingAgentCount++
 			}
 		}
+
 		receivedAt := parseEmailDate(m.Date)
 		willApply := !opts.DryRun
-		actionable := isActionable(c)
+		actionable := deferredForReview || isActionable(c)
 		if actionable {
 			actionableCount++
 		}
@@ -561,7 +600,7 @@ func scanMailboxView(
 			var sealErr error
 			encBlob, sealErr = sealBlob(receivedAt)
 			if sealErr != nil {
-				return scanned, related, backfilled, archivedCount, actionableCount, sealErr
+				return scanned, related, backfilled, archivedCount, actionableCount, pendingAgentCount, sealErr
 			}
 		}
 
@@ -608,17 +647,19 @@ func scanMailboxView(
 				detail := fmt.Sprintf(`%s (%s) %s: "%s"`, c.Label, c.Confidence, receivedAt[:10], c.Evidence)
 				return store.AddEventTx(tx, job.ID, "inbox", "inbox", detail)
 			}); err != nil {
-				return scanned, related, backfilled, archivedCount, actionableCount, err
+				return scanned, related, backfilled, archivedCount, actionableCount, pendingAgentCount, err
 			}
-			if c.Label == LabelRejected && c.Confidence == "high" {
-				_ = st.SetStatus(job.ID, model.StatusRejected, "inbox", "email "+receivedAt[:10])
-			} else if opts.AutoInterviewing && c.Label == LabelNextStep && c.Confidence == "high" && job.Status == string(model.StatusApplied) {
-				_ = st.SetStatus(job.ID, model.StatusInterviewing, "inbox", "email "+receivedAt[:10])
-			}
-			if opts.ArchiveHandled && shouldArchive(c) && view.CanArchive(m) {
-				toArchiveIDs = append(toArchiveIDs, m.ID)
-				archiveMatchIdx[m.ID] = matchIdx
-				archiveHashes[m.ID] = n.hash
+			if !deferredForReview {
+				if c.Label == LabelRejected && c.Confidence == "high" {
+					_ = st.SetStatus(job.ID, model.StatusRejected, "inbox", "email "+receivedAt[:10])
+				} else if opts.AutoInterviewing && c.Label == LabelNextStep && c.Confidence == "high" && job.Status == string(model.StatusApplied) {
+					_ = st.SetStatus(job.ID, model.StatusInterviewing, "inbox", "email "+receivedAt[:10])
+				}
+				if opts.ArchiveHandled && shouldArchive(c) && view.CanArchive(m) {
+					toArchiveIDs = append(toArchiveIDs, m.ID)
+					archiveMatchIdx[m.ID] = matchIdx
+					archiveHashes[m.ID] = n.hash
+				}
 			}
 		}
 	}
@@ -643,7 +684,7 @@ func scanMailboxView(
 			})
 		}
 	}
-	return scanned, related, backfilled, archivedCount, actionableCount, nil
+	return scanned, related, backfilled, archivedCount, actionableCount, pendingAgentCount, nil
 }
 
 // ReclassifyStored decrypts stored emails locally and re-runs Classify() to update
@@ -937,12 +978,13 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			includeIDs: inc, excludeIDs: exc,
 			inboxID: inboxID, archiveID: archiveID,
 		}
-		scanned, related, backfilled, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, followupJobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
+		scanned, related, backfilled, archived, actionable, pendingAgent, err := scanMailboxView(ctx, st, view, jobs, followupJobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
 		res.Scanned = scanned
 		res.Related = related
 		res.Backfilled = backfilled
 		res.Archived = archived
 		res.Actionable = actionable
+		res.PendingAgentReview = pendingAgent
 		return res, err
 	}
 
@@ -961,12 +1003,13 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 			archiveEnabled: opts.ArchiveHandled && !opts.DryRun,
 			archiveMailbox: archiveMailbox,
 		}
-		scanned, related, backfilled, archived, actionable, err := scanMailboxView(ctx, st, view, jobs, followupJobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
+		scanned, related, backfilled, archived, actionable, pendingAgent, err := scanMailboxView(ctx, st, view, jobs, followupJobs, since, aliasDomains, plusAddresses, opts, cipher, &res.Matches)
 		res.Scanned += scanned
 		res.Related += related
 		res.Backfilled += backfilled
 		res.Archived += archived
 		res.Actionable += actionable
+		res.PendingAgentReview += pendingAgent
 		if err != nil {
 			return res, err
 		}

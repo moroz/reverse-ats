@@ -1369,3 +1369,280 @@ func TestRetroactiveArchiveAfterNoArchiveScan(t *testing.T) {
 		t.Fatalf("run 3: expected 0 archived on idempotent rerun, got %d", r3.Archived)
 	}
 }
+
+func TestInboxTriageModesAgentAndLLM(t *testing.T) {
+	cipher, err := mailcrypto.New("test-secret-key-base-for-inbox-triage-modes-0123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Fake JMAP server with alias-routed confirmation, putative rejection, interview invite,
+	// plus a non-alias email and a personal canary.
+	var mu sync.Mutex
+	mailboxes := map[string]map[string]bool{
+		"A1": {"mb-inbox": true}, // alias confirmation -> auto-archived
+		"A2": {"mb-inbox": true}, // alias putative rejection -> needs triage
+		"A3": {"mb-inbox": true}, // alias interview invite -> needs triage
+		"A4": {"mb-inbox": true}, // personal canary -> untouched
+	}
+	var jmapSrv *httptest.Server
+	jmapSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jmap/session" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiUrl":          jmapSrv.URL + "/jmap/api",
+				"primaryAccounts": map[string]string{"urn:ietf:params:jmap:mail": "acc1"},
+			})
+			return
+		}
+		var req struct {
+			MethodCalls [][]json.RawMessage `json:"methodCalls"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var responses []any
+		for _, mc := range req.MethodCalls {
+			var method, callID string
+			var args map[string]any
+			_ = json.Unmarshal(mc[0], &method)
+			_ = json.Unmarshal(mc[1], &args)
+			_ = json.Unmarshal(mc[2], &callID)
+			switch method {
+			case "Mailbox/get":
+				responses = append(responses, []any{"Mailbox/get", map[string]any{
+					"list": []map[string]any{
+						{"id": "mb-inbox", "name": "Inbox", "role": "inbox"},
+						{"id": "mb-archive", "name": "Archive", "role": "archive"},
+					},
+				}, callID})
+			case "Email/query":
+				responses = append(responses, []any{"Email/query", map[string]any{"ids": []string{"A1", "A2", "A3", "A4"}}, callID})
+			case "Email/get":
+				propsAny, _ := args["properties"].([]any)
+				props := map[string]bool{}
+				for _, p := range propsAny {
+					if ps, ok := p.(string); ok {
+						props[ps] = true
+					}
+				}
+				idsAny, _ := args["ids"].([]any)
+				mu.Lock()
+				all := map[string]map[string]any{
+					"A1": {
+						"id": "A1", "from": []map[string]string{{"name": "Acme", "email": "no-reply@acme.com"}},
+						"to":      []map[string]string{{"email": "acme@example.dev"}},
+						"subject": "Application received", "receivedAt": "2026-12-10T10:00:00Z", "messageId": []string{"t1@acme.com"},
+						"mailboxIds": mailboxes["A1"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "Thank you for applying. We have received your application."}},
+					},
+					"A2": {
+						"id": "A2", "from": []map[string]string{{"name": "Globex", "email": "careers@globex.com"}},
+						"to":      []map[string]string{{"email": "globex@example.dev"}},
+						"subject": "Update on your application", "receivedAt": "2026-12-10T11:00:00Z", "messageId": []string{"t2@globex.com"},
+						"mailboxIds": mailboxes["A2"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We regret to inform you that we will not be moving forward."}},
+					},
+					"A3": {
+						"id": "A3", "from": []map[string]string{{"name": "Initech", "email": "recruiting@initech.com"}},
+						"to":      []map[string]string{{"email": "initech@example.dev"}},
+						"subject": "Interview invitation", "receivedAt": "2026-12-10T12:00:00Z", "messageId": []string{"t3@initech.com"},
+						"mailboxIds": mailboxes["A3"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "Please pick a time for an interview next week."}},
+					},
+					"A4": {
+						"id": "A4", "from": []map[string]string{{"name": "Bank", "email": "alerts@bank.invalid"}},
+						"to":      []map[string]string{{"email": "personal@gmail.com"}},
+						"subject": "CANARY-BANK", "receivedAt": "2026-12-10T13:00:00Z", "messageId": []string{"t4@bank.invalid"},
+						"mailboxIds": mailboxes["A4"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "CANARY-BODY"}},
+					},
+				}
+				var list []map[string]any
+				for _, idAny := range idsAny {
+					id, _ := idAny.(string)
+					if src, ok := all[id]; ok {
+						item := map[string]any{"id": id}
+						for k := range props {
+							if v, exists := src[k]; exists {
+								item[k] = v
+							}
+						}
+						list = append(list, item)
+					}
+				}
+				mu.Unlock()
+				responses = append(responses, []any{"Email/get", map[string]any{"list": list}, callID})
+			case "Email/set":
+				mu.Lock()
+				upd, _ := args["update"].(map[string]any)
+				updated := map[string]any{}
+				for id := range upd {
+					updated[id] = nil
+					mailboxes[id] = map[string]bool{"mb-archive": true}
+				}
+				mu.Unlock()
+				responses = append(responses, []any{"Email/set", map[string]any{"updated": updated}, callID})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"methodResponses": responses})
+	}))
+	defer jmapSrv.Close()
+
+	setCleanInboxEnv(t, map[string]string{
+		"FASTMAIL_API_TOKEN": "rw-token",
+		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+	})
+
+	// --- Subtest 1: triageMode = "agent" ---
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/1", Title: "Engineer", Company: "Acme"},
+		{Source: "manual", URL: "https://globex.com/2", Title: "Engineer", Company: "Globex"},
+		{Source: "manual", URL: "https://initech.com/3", Title: "Engineer", Company: "Initech"},
+	})
+	for _, id := range []int64{1, 2, 3} {
+		_ = st.SetStatus(id, model.StatusApplied, "cli", "")
+	}
+
+	cfg := config.InboxConfig{
+		AliasDomain:    "example.dev",
+		Mailboxes:      []string{"INBOX", "Archive"},
+		ArchiveHandled: true,
+		ArchiveMailbox: "Archive",
+		TriageMode:     "agent",
+	}
+	r1, err := Scan(context.Background(), st, ScanOptions{InboxConfig: cfg, SinceDays: 30, Cipher: cipher})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Only A1 (simple confirmation) should be auto-archived; A2 (rejection) and A3 (interview) wait for agent triage!
+	if r1.Archived != 1 || r1.PendingAgentReview != 2 {
+		t.Fatalf("agent mode run 1: expected archived=1 pendingAgentReview=2, got %+v", r1)
+	}
+	// Globex (#2) must NOT be prematurely rejected before agent verifies it!
+	globex, _ := st.GetJobDetail(2)
+	if globex.Status != model.StatusApplied {
+		t.Fatalf("expected Globex to remain applied until agent verifies, got %s", globex.Status)
+	}
+
+	// Export agent review: should contain A2 and A3 (not A1 which is done, not A4 canary).
+	exp, err := ExportAgentReview(st, cipher, cfg, "open", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.Count != 2 {
+		t.Fatalf("expected 2 unverified items in export, got %d", exp.Count)
+	}
+	var verdicts []AgentReviewVerdict
+	for _, it := range exp.Items {
+		if it.Company == "Globex" {
+			verdicts = append(verdicts, AgentReviewVerdict{ID: it.ID, Label: "rejected", Confidence: "high", Evidence: "Clear rejection"})
+		} else {
+			verdicts = append(verdicts, AgentReviewVerdict{ID: it.ID, Label: "next_step", Confidence: "high", Evidence: "Interview invite"})
+		}
+	}
+	rawV, _ := json.Marshal(verdicts)
+	if _, err := ImportAgentReview(st, rawV, false); err != nil {
+		t.Fatal(err)
+	}
+	// Now Globex (#2) is rejected, and a second export skips already-verified Initech interview invite.
+	globex, _ = st.GetJobDetail(2)
+	if globex.Status != model.StatusRejected {
+		t.Fatalf("expected Globex rejected after agent import, got %s", globex.Status)
+	}
+	exp2, err := ExportAgentReview(st, cipher, cfg, "open", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp2.Count != 0 {
+		t.Fatalf("expected 0 unverified open items after import, got %d", exp2.Count)
+	}
+	// Next scan with --archive retroactively archives the agent-verified Globex rejection (A2), leaving Initech (A3) in INBOX!
+	r2, err := Scan(context.Background(), st, ScanOptions{InboxConfig: cfg, SinceDays: 30, Cipher: cipher})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Archived != 1 {
+		t.Fatalf("expected 1 retroactively archived item (A2) after agent verification, got %d", r2.Archived)
+	}
+
+	// --- Subtest 2: triageMode = "llm" verifies putative rejections too, skips simple confirmations ---
+	mu.Lock()
+	mailboxes["A1"] = map[string]bool{"mb-inbox": true}
+	mailboxes["A2"] = map[string]bool{"mb-inbox": true}
+	mailboxes["A3"] = map[string]bool{"mb-inbox": true}
+	mu.Unlock()
+
+	var llmCalls []string
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		userMsg := ""
+		for _, m := range body.Messages {
+			if m.Role == "user" {
+				userMsg = m.Content
+			}
+		}
+		mu.Lock()
+		llmCalls = append(llmCalls, userMsg)
+		mu.Unlock()
+		// Flip Globex putative rejection to "received" (simulating catching a false rejection!),
+		// confirm Initech as "next_step".
+		reply := `{"label":"next_step","evidence":"real interview"}`
+		if strings.Contains(userMsg, "Company: Globex") {
+			reply = `{"label":"received","evidence":"conditional disclaimer only"}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": reply}}},
+		})
+	}))
+	defer llmSrv.Close()
+
+	stLLM, _ := store.OpenMemory()
+	defer stLLM.Close()
+	_, _ = ingest.IngestRawJobs(stLLM, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/1", Title: "Engineer", Company: "Acme"},
+		{Source: "manual", URL: "https://globex.com/2", Title: "Engineer", Company: "Globex"},
+		{Source: "manual", URL: "https://initech.com/3", Title: "Engineer", Company: "Initech"},
+	})
+	for _, id := range []int64{1, 2, 3} {
+		_ = stLLM.SetStatus(id, model.StatusApplied, "cli", "")
+	}
+	t.Setenv("TEST_LLM_KEY", "dummy-key")
+	llmCfg := config.LLMConfig{
+		Provider:  "openai",
+		BaseURL:   llmSrv.URL,
+		Model:     "test-model",
+		APIKeyEnv: "TEST_LLM_KEY",
+	}
+	cfgLLM := cfg
+	cfgLLM.TriageMode = "llm"
+	rLLM, err := Scan(context.Background(), stLLM, ScanOptions{InboxConfig: cfgLLM, SinceDays: 30, LLM: &llmCfg, Cipher: cipher})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// LLM should have been called exactly twice (Globex + Initech), NOT for Acme simple confirmation or Bank canary!
+	if len(llmCalls) != 2 {
+		t.Fatalf("expected 2 LLM calls (Globex + Initech), got %d", len(llmCalls))
+	}
+	for _, c := range llmCalls {
+		if strings.Contains(c, "Acme") || strings.Contains(c, "CANARY") {
+			t.Fatalf("simple confirmation or canary should never be sent to LLM: %s", c)
+		}
+	}
+	// Because LLM flipped Globex from rejection to received, Globex stays applied and both A1 + A2 are archived!
+	globexLLM, _ := stLLM.GetJobDetail(2)
+	if globexLLM.Status != model.StatusApplied {
+		t.Fatalf("expected Globex to stay applied when LLM flipped false rejection to received, got %s", globexLLM.Status)
+	}
+	if rLLM.Archived != 2 || rLLM.Actionable != 1 {
+		t.Fatalf("expected archived=2 (A1, A2) actionable=1 (A3), got %+v", rLLM)
+	}
+}

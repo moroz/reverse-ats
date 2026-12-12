@@ -136,6 +136,7 @@ type InboxConfig struct {
 	ArchiveHandled   bool              `toml:"archiveHandled"`
 	ArchiveMailbox   string            `toml:"archiveMailbox"`
 	StoreEmails      *bool             `toml:"storeEmails"`
+	TriageMode       string            `toml:"triageMode"` // regex (default) | llm | agent
 }
 
 type SalaryTiers struct {
