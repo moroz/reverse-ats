@@ -1,9 +1,12 @@
 package scrape
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/moroz/reverse-ats/internal/model"
 )
@@ -44,18 +47,41 @@ func DetectBoards(text string) []model.Source {
 					continue matches
 				}
 			}
-			key := p.typ + "/" + strings.ToLower(board)
-			if seen[key] {
+			src := model.Source{Type: p.typ, Board: board, EU: p.euIfGroup > 0 && m[p.euIfGroup] != "", Enabled: true}
+			if seen[src.Key()] || CheckSource(src) != nil {
 				continue
 			}
-			seen[key] = true
-			out = append(out, model.Source{
-				Type:    p.typ,
-				Board:   board,
-				EU:      p.euIfGroup > 0 && m[p.euIfGroup] != "",
-				Enabled: true,
-			})
+			seen[src.Key()] = true
+			out = append(out, src)
 		}
 	}
 	return out
+}
+
+// CheckSource reports why a source cannot be scraped, or nil.
+func CheckSource(s model.Source) error {
+	if !slices.Contains(Types(), s.Type) {
+		return fmt.Errorf("unknown source type %q (use %s)", s.Type, strings.Join(Types(), ", "))
+	}
+	if s.Type == model.SourceCareersURL {
+		if u, err := url.Parse(s.Board); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("%s needs a full URL, got %q", s.Type, s.Board)
+		}
+	} else if strings.TrimSpace(s.Board) == "" || strings.ContainsAny(s.Board, "/:?#") || Printable(s.Board) != s.Board {
+		return fmt.Errorf("%s needs the board name from the URL, got %q (try `jobhunt detect-ats <careers-url>`)", s.Type, s.Board)
+	}
+	if _, err := regexp.Compile(s.FollowLinks); err != nil {
+		return fmt.Errorf("follow-links: %w", err)
+	}
+	return nil
+}
+
+// Printable drops control characters, so text from a web page cannot drive the terminal.
+func Printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, s)
 }

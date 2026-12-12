@@ -19,6 +19,7 @@ const defaultMaxLinks = 30
 var (
 	jsonLDRE = regexp.MustCompile(`(?is)<script[^>]*type=["']application/ld\+json["'][^>]*>(.*?)</script>`)
 	hrefRE   = regexp.MustCompile(`(?i)href=["']([^"'#]+)["']`)
+	entityRE = regexp.MustCompile(`(?i)&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]*);`)
 )
 
 // fetchCareersPage reads schema.org JobPosting data from a page and, when FollowLinks
@@ -75,7 +76,8 @@ func matchingLinks(page, pageURL string, re *regexp.Regexp) []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, m := range hrefRE.FindAllStringSubmatch(page, -1) {
-		u, err := base.Parse(html.UnescapeString(m[1]))
+		// Unlike html.UnescapeString, leave "&region=" alone: it is not "&reg;".
+		u, err := base.Parse(entityRE.ReplaceAllStringFunc(m[1], html.UnescapeString))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 			continue
 		}
@@ -102,6 +104,8 @@ func jsonLDJobs(page, pageURL, company string) []model.RawJob {
 			return
 		}
 		visit(node["@graph"])
+		visit(node["itemListElement"])
+		visit(node["item"])
 		if isJobPosting(node["@type"]) {
 			if job := jsonLDJob(node, pageURL, company); job.Title != "" {
 				out = append(out, job)
@@ -116,7 +120,30 @@ func jsonLDJobs(page, pageURL, company string) []model.RawJob {
 			visit(v)
 		}
 	}
+	separateSharedLinks(out, pageURL)
 	return out
+}
+
+// separateSharedLinks gives each posting its own URL when several have only the page's,
+// because ingest treats postings with the same URL as one job.
+func separateSharedLinks(jobs []model.RawJob, pageURL string) {
+	var shared []*model.RawJob
+	for i := range jobs {
+		if jobs[i].URL == pageURL {
+			shared = append(shared, &jobs[i])
+		}
+	}
+	u, err := url.Parse(pageURL)
+	if err != nil || len(shared) < 2 {
+		return
+	}
+	for _, j := range shared {
+		q := u.Query()
+		q.Set("posting", normalize.FileToken(j.Title+" "+j.Location))
+		withPosting := *u
+		withPosting.RawQuery = q.Encode()
+		j.URL = withPosting.String()
+	}
 }
 
 func isJobPosting(v any) bool {
@@ -170,9 +197,10 @@ func jsonLDJob(node object, pageURL, company string) model.RawJob {
 			link = u.String()
 		}
 	}
+	// The identifier is left out: ingest expects IDs to be unique within a source, and
+	// this source is shared by every company with a careers page.
 	return model.RawJob{
 		Source:         model.SourceCareersURL,
-		ExternalID:     firstOf(node.str("identifier"), node.obj("identifier").str("value")),
 		URL:            link,
 		Title:          normalize.HTMLToText(node.str("title")),
 		Company:        firstOf(node.str("hiringOrganization"), node.obj("hiringOrganization").str("name"), company),

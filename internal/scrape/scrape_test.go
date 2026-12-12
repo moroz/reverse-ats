@@ -77,12 +77,12 @@ func TestFetch(t *testing.T) {
 			src:  model.Source{Type: "ashby", Board: "Acme"},
 			pages: pages{"https://api.ashbyhq.com/posting-api/job-board/Acme?includeCompensation=true": `{"jobs":[
 				{"id":"hidden","title":"Hidden","isListed":false},
-				{"id":"b","title":"Engineer","jobUrl":"https://jobs.ashbyhq.com/Acme/b","isListed":true,"isRemote":null,"workplaceType":"OnSite",
+				{"id":"b","title":"Engineer","jobUrl":"https://jobs.ashbyhq.com/Acme/b","isListed":true,"isRemote":true,"workplaceType":"Hybrid",
 				 "location":"Utrecht","secondaryLocations":[{"location":"Ghent"}],"descriptionHtml":"<p>Go</p>","publishedAt":"2026-12-01T00:00:00.000+00:00",
 				 "compensation":{"summaryComponents":[{"compensationType":"EquityPercentage"},
 				   {"compensationType":"Salary","minValue":6000,"maxValue":7000,"currencyCode":"EUR","interval":"1 MONTH"}]}}]}`},
 			want: []model.RawJob{{Source: "ashby", ExternalID: "b", URL: "https://jobs.ashbyhq.com/Acme/b", Title: "Engineer", Company: "Acme",
-				Location: "Utrecht, Ghent", Remote: "onsite", Description: "Go", SalaryMin: f(6000), SalaryMax: f(7000),
+				Location: "Utrecht, Ghent", Remote: "hybrid", Description: "Go", SalaryMin: f(6000), SalaryMax: f(7000),
 				SalaryCurrency: "EUR", SalaryPeriod: "month", PostedAt: "2026-12-01T00:00:00.000Z"}},
 		},
 		{
@@ -126,17 +126,17 @@ func TestFetch(t *testing.T) {
 			name: "careers page with followed links",
 			src:  model.Source{Type: "careers-page", Board: "https://acme.com/careers", Company: "Acme", FollowLinks: `/careers/\d+`, MaxLinks: 2},
 			pages: pages{
-				"https://acme.com/careers": `<a href="/careers/1">1</a><a href="/careers/1">again</a><a href="/careers/2?a=1&amp;b=2">2</a><a href="/careers/3">over the limit</a><a href="/about">x</a>`,
+				"https://acme.com/careers": `<a href="/careers/1">1</a><a href="/careers/1">again</a><a href="/careers/2?a=1&amp;b=2&region=eu">2</a><a href="/careers/3">over the limit</a><a href="/about">x</a>`,
 				"https://acme.com/careers/1": `<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":["JobPosting"],
 					"title":"Senior Engineer","description":"&lt;p&gt;Go&lt;/p&gt;","datePosted":"2026-12-01","hiringOrganization":{"name":"Acme BV"},
 					"identifier":{"value":42},"employmentType":["FULL_TIME","PART_TIME"],
 					"jobLocation":[{"address":{"addressLocality":"Delft","addressCountry":{"name":"NL"}}},{"address":"Ghent"}],
 					"baseSalary":{"currency":"EUR","value":{"minValue":70000,"maxValue":90000,"unitText":"YEAR"}}}]}</script>
 					<script type="application/ld+json">{broken</script>`,
-				"https://acme.com/careers/2?a=1&b=2": `<script type='application/ld+json'>[{"@type":"JobPosting","title":"SRE","url":"/jobs/sre","jobLocationType":"TELECOMMUTE"}]</script>`,
+				"https://acme.com/careers/2?a=1&b=2&region=eu": `<script type='application/ld+json'>[{"@type":"JobPosting","title":"SRE","url":"/jobs/sre","jobLocationType":"TELECOMMUTE"}]</script>`,
 			},
 			want: []model.RawJob{
-				{Source: "careers-page", ExternalID: "42", URL: "https://acme.com/careers/1", Title: "Senior Engineer", Company: "Acme BV",
+				{Source: "careers-page", URL: "https://acme.com/careers/1", Title: "Senior Engineer", Company: "Acme BV",
 					Location: "Delft, NL / Ghent", Remote: "unknown", Description: "Go", SalaryMin: f(70000), SalaryMax: f(90000),
 					SalaryCurrency: "EUR", SalaryPeriod: "year", EmploymentType: "FULL_TIME, PART_TIME", PostedAt: "2026-12-01T00:00:00.000Z"},
 				{Source: "careers-page", URL: "https://acme.com/jobs/sre", Title: "SRE", Company: "Acme", Remote: "remote"},
@@ -163,13 +163,59 @@ func TestFetch(t *testing.T) {
 	}
 }
 
+func TestFetchRejectsUnexpectedResponses(t *testing.T) {
+	for typ, page := range map[string][2]string{
+		"greenhouse":      {"https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true", `{"error":"down"}`},
+		"lever":           {"https://api.lever.co/v0/postings/acme?mode=json", `{"ok":false}`},
+		"ashby":           {"https://api.ashbyhq.com/posting-api/job-board/acme?includeCompensation=true", `{}`},
+		"recruitee":       {"https://acme.recruitee.com/api/offers/", `[]`},
+		"smartrecruiters": {"https://api.smartrecruiters.com/v1/companies/acme/postings?limit=100&offset=0", `{"content":null}`},
+		"workable":        {"https://apply.workable.com/api/v1/widget/accounts/acme?details=true", `{"jobs":{}}`},
+	} {
+		if _, err := testClient(pages{page[0]: page[1]}).Fetch(t.Context(), model.Source{Type: typ, Board: "acme"}); err == nil || !strings.Contains(err.Error(), "unexpected response") {
+			t.Errorf("%s: got %v", typ, err)
+		}
+	}
+}
+
+// Postings that share a page, or an identifier with another company's, must stay separate jobs.
+func TestCareersPostingsStaySeparate(t *testing.T) {
+	st, paths := testWorkspace(t,
+		model.Source{Type: "careers-page", Board: "https://a.com/jobs", Company: "A", Enabled: true},
+		model.Source{Type: "careers-page", Board: "https://b.com/jobs", Company: "B", Enabled: true},
+	)
+	client := testClient(pages{
+		"https://a.com/jobs": `<script type="application/ld+json">{"@type":"ItemList","itemListElement":[
+			{"@type":"ListItem","item":{"@type":"JobPosting","title":"Go Engineer","identifier":"1","baseSalary":{"value":{"minValue":"NaN"}}}},
+			{"@type":"ListItem","item":{"@type":"JobPosting","title":"Designer","identifier":"1"}}]}</script>`,
+		"https://b.com/jobs": `<script type="application/ld+json">{"@type":"JobPosting","title":"Accountant","identifier":"1"}</script>`,
+	})
+	res, err := Run(t.Context(), st, paths, Options{Source: "careers", Out: io.Discard, Client: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := ingest.IngestFiles(st, paths.RawDir, res.Files)
+	if err != nil || stats.Inserted != 3 || stats.Merged != 0 {
+		t.Fatalf("got %+v, err %v", stats, err)
+	}
+}
+
+func TestPartialResultIsNotAFailure(t *testing.T) {
+	st, paths := testWorkspace(t, model.Source{Type: "careers-page", Board: "https://a.com/jobs", FollowLinks: "/jobs/", Enabled: true})
+	client := testClient(pages{"https://a.com/jobs": `<a href="/jobs/dead">x</a><script type="application/ld+json">{"@type":"JobPosting","title":"Engineer"}</script>`})
+	res, err := Run(t.Context(), st, paths, Options{Source: "all", Out: io.Discard, Client: client})
+	if err != nil || res.Tried != 1 || res.Failed != 0 || len(res.Files) != 1 {
+		t.Fatalf("got %+v, err %v", res, err)
+	}
+}
+
 func TestDetectBoards(t *testing.T) {
 	got := DetectBoards(`
 		<a href="https://boards.greenhouse.io/acme/jobs/1">x</a>
 		<script src="https://boards.greenhouse.io/embed/job_board/js?for=globex"></script>
 		<a href="https://job-boards.eu.greenhouse.io/ACME">dup</a>
 		<iframe src="https://jobs.eu.lever.co/foo-bar"></iframe>
-		<a href="https://jobs.ashbyhq.com/Big%20Corp/123">x</a>
+		<a href="https://jobs.ashbyhq.com/Big%20Corp/123">x</a> <a href="https://jobs.ashbyhq.com/%1b%5b31mRED">x</a>
 		<a href="https://careers.recruitee.com/">x</a> <a href="https://initech.recruitee.com/o/dev">x</a>
 		<a href="https://jobs.smartrecruiters.com/Hooli1/99">x</a> <a href="https://apply.workable.com/api/v1">x</a>`)
 	want := []model.Source{
@@ -192,7 +238,7 @@ func testWorkspace(t *testing.T, sources ...model.Source) (*store.Store, config.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	if _, err := st.SaveSources(sources); err != nil {
+	if err := st.SaveSources(sources); err != nil {
 		t.Fatal(err)
 	}
 	home := t.TempDir()

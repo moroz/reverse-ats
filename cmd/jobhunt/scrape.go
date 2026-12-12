@@ -8,9 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +27,9 @@ func cmdScrape(ctx context.Context, st *store.Store, paths config.Paths, args []
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
 	}
+	if fs.NArg() > 0 {
+		return errors.New("usage: jobhunt scrape [--source S] [--no-ingest]")
+	}
 	res, scrapeErr := scrape.Run(ctx, st, paths, scrape.Options{Source: *source, Out: os.Stderr})
 	// Keep what was collected before an error or Ctrl-C.
 	if len(res.Files) > 0 {
@@ -42,6 +43,9 @@ func cmdScrape(ctx context.Context, st *store.Store, paths config.Paths, args []
 				return errors.Join(scrapeErr, err)
 			}
 			fmt.Printf("ingested: +%d new, %d duplicates merged, %d invalid\n", stats.Inserted, stats.Merged, stats.Invalid)
+			for _, e := range stats.Errors[:min(len(stats.Errors), 10)] {
+				fmt.Fprintf(os.Stderr, "  ! %s\n", scrape.Printable(e))
+			}
 		}
 	}
 	switch {
@@ -69,11 +73,14 @@ func cmdDetectATS(ctx context.Context, st *store.Store, args []string) error {
 		return errors.New("usage: jobhunt detect-ats <careers-url> [--add] [--company NAME] [--json]")
 	}
 	target := fs.Arg(0)
-	page, err := new(scrape.Client).FetchText(ctx, target)
-	if err != nil {
-		return err
+	found := scrape.DetectBoards(target)
+	if len(found) == 0 {
+		page, err := new(scrape.Client).FetchText(ctx, target)
+		if err != nil {
+			return err
+		}
+		found = scrape.DetectBoards(page)
 	}
-	found := scrape.DetectBoards(target + "\n" + page)
 	for i := range found {
 		found[i].Company = *company
 	}
@@ -89,11 +96,16 @@ func cmdDetectATS(ctx context.Context, st *store.Store, args []string) error {
 		return nil
 	}
 	if *add {
-		added, err := st.SaveSources(found)
+		// Boards that are already known keep their settings, and stay off if they were disabled.
+		known, err := knownSources(st)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(os.Stderr, "added %d, already known %d\n", added, len(found)-added)
+		added := slices.DeleteFunc(slices.Clone(found), func(s model.Source) bool { return known[s.Key()].ID != 0 })
+		if err := st.SaveSources(added); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "added %d, already known %d\n", len(added), len(found)-len(added))
 	}
 	return nil
 }
@@ -114,23 +126,44 @@ func cmdSources(st *store.Store, args []string) error {
 		if len(args) == 0 {
 			return fmt.Errorf("usage: jobhunt sources %s <id> [<id> ...]", sub)
 		}
-		for _, a := range args {
-			id, err := strconv.ParseInt(a, 10, 64)
-			if err != nil {
-				return fmt.Errorf("invalid source id %q", a)
-			}
-			if sub == "remove" {
-				err = st.DeleteSource(id)
-			} else {
-				err = st.SetSourceEnabled(id, sub == "enable")
-			}
-			if err != nil {
-				return err
-			}
-		}
-		return nil
+		return changeSources(st, sub, args)
 	}
 	return fmt.Errorf("unknown sources subcommand %q (use list, add, import, enable, disable, or remove)", sub)
+}
+
+func changeSources(st *store.Store, action string, args []string) error {
+	list, err := st.ListSources()
+	if err != nil {
+		return err
+	}
+	// Check every ID first, so a typo does not leave the change half done.
+	ids := make([]int64, len(args))
+	for i, a := range args {
+		ids[i], err = strconv.ParseInt(a, 10, 64)
+		if err != nil || !slices.ContainsFunc(list, func(s model.Source) bool { return s.ID == ids[i] }) {
+			return fmt.Errorf("no source with id %q", a)
+		}
+	}
+	for _, id := range ids {
+		if action == "remove" {
+			err = st.DeleteSource(id)
+		} else {
+			err = st.SetSourceEnabled(id, action == "enable")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func knownSources(st *store.Store) (map[string]model.Source, error) {
+	list, err := st.ListSources()
+	known := make(map[string]model.Source, len(list))
+	for _, s := range list {
+		known[s.Key()] = s
+	}
+	return known, err
 }
 
 func cmdSourcesList(st *store.Store, args []string) error {
@@ -158,13 +191,13 @@ func cmdSourcesList(st *store.Store, args []string) error {
 				state += fmt.Sprintf("  %d postings", *s.LastCount)
 			}
 			if s.LastError != nil {
-				state += "  FAILED: " + *s.LastError
+				state += "  ! " + scrape.Printable(*s.LastError)
 			}
 		}
 		if !s.Enabled {
 			state = "disabled  " + state
 		}
-		fmt.Printf("%4d  %-15s  %-28s  %-24s  %s\n", s.ID, s.Type, s.Board, s.Company, state)
+		fmt.Printf("%4d  %-15s  %-28s  %-24s  %s\n", s.ID, s.Type, s.Board, scrape.Printable(s.Company), state)
 	}
 	return nil
 }
@@ -182,18 +215,43 @@ func cmdSourcesAdd(st *store.Store, args []string) error {
 	if fs.NArg() != 2 {
 		return fmt.Errorf("usage: jobhunt sources add <type> <board | careers-url> [--company NAME] [--eu] [--follow-links RE] [--max-links N] [--domain D]\ntypes: %s", strings.Join(scrape.Types(), ", "))
 	}
-	src := model.Source{
-		Type: fs.Arg(0), Board: fs.Arg(1), Company: *company, EU: *eu,
-		FollowLinks: *followLinks, MaxLinks: *maxLinks, CompanyDomain: *domain, Enabled: true,
-	}
-	if err := checkSource(src); err != nil {
-		return err
-	}
-	added, err := st.SaveSources([]model.Source{src})
+	known, err := knownSources(st)
 	if err != nil {
 		return err
 	}
-	fmt.Println(map[int]string{0: "updated", 1: "added"}[added])
+	src := model.Source{Type: fs.Arg(0), Board: fs.Arg(1), Enabled: true}
+	old, exists := known[src.Key()]
+	if exists {
+		src = old // only the flags given change it
+	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "company":
+			src.Company = *company
+		case "eu":
+			src.EU = *eu
+		case "follow-links":
+			src.FollowLinks = *followLinks
+		case "max-links":
+			src.MaxLinks = *maxLinks
+		case "domain":
+			src.CompanyDomain = *domain
+		}
+	})
+	if err := scrape.CheckSource(src); err != nil {
+		return err
+	}
+	if err := st.SaveSources([]model.Source{src}); err != nil {
+		return err
+	}
+	switch {
+	case !exists:
+		fmt.Println("added")
+	case !src.Enabled:
+		fmt.Printf("updated; it is disabled (turn it on with: jobhunt sources enable %d)\n", src.ID)
+	default:
+		fmt.Println("updated")
+	}
 	return nil
 }
 
@@ -210,55 +268,66 @@ func cmdSourcesImport(st *store.Store, args []string) error {
 		defer f.Close()
 		in = f
 	}
-	sources, err := readSources(in)
+	known, err := knownSources(st)
 	if err != nil {
 		return err
 	}
-	added, err := st.SaveSources(sources)
+	sources, err := readSources(in, known)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("added %d, updated %d\n", added, len(sources)-added)
+	if err := st.SaveSources(sources); err != nil {
+		return err
+	}
+	updated := 0
+	for _, s := range sources {
+		if s.ID != 0 {
+			updated++
+		}
+	}
+	fmt.Printf("added %d, updated %d\n", len(sources)-updated, updated)
 	return nil
 }
 
-// readSources reads one JSON object per line. A source is enabled unless it says otherwise.
-func readSources(in io.Reader) ([]model.Source, error) {
+// readSources reads one JSON object per line. A known source keeps the fields a line leaves
+// out, and a new one is enabled unless the line says otherwise.
+func readSources(in io.Reader, known map[string]model.Source) ([]model.Source, error) {
 	var out []model.Source
+	index := map[string]int{} // a board listed twice counts once
 	sc := bufio.NewScanner(in)
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
-		src := model.Source{Enabled: true}
+		var id model.Source
+		if err := json.Unmarshal([]byte(line), &id); err != nil {
+			return nil, fmt.Errorf("line %d: %w", n, err)
+		}
+		src, ok := known[id.Key()]
+		if i, listed := index[id.Key()]; listed {
+			src, ok = out[i], true
+		}
+		if !ok {
+			src.Enabled = true
+		}
+		rowID := src.ID
 		dec := json.NewDecoder(strings.NewReader(line))
 		dec.DisallowUnknownFields()
 		err := dec.Decode(&src)
+		src.ID = rowID // IDs in an exported file belong to another database
 		if err == nil {
-			err = checkSource(src)
+			err = scrape.CheckSource(src)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", n, err)
 		}
+		if i, listed := index[src.Key()]; listed {
+			out[i] = src
+			continue
+		}
+		index[src.Key()] = len(out)
 		out = append(out, src)
 	}
 	return out, sc.Err()
-}
-
-func checkSource(s model.Source) error {
-	if !slices.Contains(scrape.Types(), s.Type) {
-		return fmt.Errorf("unknown source type %q (use %s)", s.Type, strings.Join(scrape.Types(), ", "))
-	}
-	if s.Type == model.SourceCareersURL {
-		if u, err := url.Parse(s.Board); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("%s needs a full URL, got %q", s.Type, s.Board)
-		}
-	} else if s.Board == "" || strings.ContainsAny(s.Board, "/:?# ") {
-		return fmt.Errorf("%s needs the board name from the URL, got %q (try `jobhunt detect-ats <careers-url>`)", s.Type, s.Board)
-	}
-	if _, err := regexp.Compile(s.FollowLinks); err != nil {
-		return fmt.Errorf("follow-links: %w", err)
-	}
-	return nil
 }

@@ -26,7 +26,8 @@ type Options struct {
 	Client *Client
 }
 
-// Result lists the raw files written and how many sources were tried and failed.
+// Result lists the raw files written and how many sources were tried, and how many of
+// those returned nothing because of an error.
 type Result struct {
 	Files  []string
 	Tried  int
@@ -64,10 +65,16 @@ func Run(ctx context.Context, st *store.Store, paths config.Paths, opts Options)
 		if ctx.Err() != nil {
 			break // interrupted, which says nothing about the board
 		}
-		if scrapeErr != nil {
+		if scrapeErr != nil && len(found) == 0 {
 			res.Failed++
-			fmt.Fprintf(opts.Out, "  ! %s/%s: %d postings, then: %v\n", s.Type, s.Board, len(found), scrapeErr)
-		} else {
+		}
+		switch {
+		case scrapeErr != nil:
+			fmt.Fprintf(opts.Out, "  ! %s/%s: %d postings, then: %s\n", s.Type, s.Board, len(found), Printable(scrapeErr.Error()))
+		case len(found) == 0:
+			// SmartRecruiters answers the same way for a company it does not know.
+			fmt.Fprintf(opts.Out, "  %s/%s: 0 postings (check the board name if you expected some)\n", s.Type, s.Board)
+		default:
 			fmt.Fprintf(opts.Out, "  %s/%s: %d postings\n", s.Type, s.Board, len(found))
 		}
 		if err := st.RecordScrape(s.ID, len(found), scrapeErr); err != nil {

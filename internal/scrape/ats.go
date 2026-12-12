@@ -74,8 +74,12 @@ func fetchGreenhouse(ctx context.Context, c *Client, s model.Source) ([]model.Ra
 	if err != nil {
 		return nil, err
 	}
+	postings, err := asObject(data).list("jobs")
+	if err != nil {
+		return nil, err
+	}
 	var out []model.RawJob
-	for _, j := range asObject(data).objects("jobs") {
+	for _, j := range postings {
 		location := j.obj("location").str("name")
 		out = append(out, model.RawJob{
 			Source:      "greenhouse",
@@ -101,8 +105,12 @@ func fetchLever(ctx context.Context, c *Client, s model.Source) ([]model.RawJob,
 	if err != nil {
 		return nil, err
 	}
+	postings, err := (object{"jobs": data}).list("jobs")
+	if err != nil {
+		return nil, err
+	}
 	var out []model.RawJob
-	for _, j := range (object{"jobs": data}).objects("jobs") {
+	for _, j := range postings {
 		cat, salary := j.obj("categories"), j.obj("salaryRange")
 		location := cat.str("location")
 		if location == "" {
@@ -146,8 +154,12 @@ func fetchAshby(ctx context.Context, c *Client, s model.Source) ([]model.RawJob,
 	if err != nil {
 		return nil, err
 	}
+	postings, err := asObject(data).list("jobs")
+	if err != nil {
+		return nil, err
+	}
 	var out []model.RawJob
-	for _, j := range asObject(data).objects("jobs") {
+	for _, j := range postings {
 		if listed, ok := j["isListed"].(bool); ok && !listed {
 			continue
 		}
@@ -163,13 +175,14 @@ func fetchAshby(ctx context.Context, c *Client, s model.Source) ([]model.RawJob,
 			locations = append(locations, l.str("location"))
 		}
 		remote := string(model.RemoteUnknown)
-		switch {
-		case j.bool("isRemote"):
-			remote = string(model.RemoteRemote)
-		case j.str("workplaceType") == "Hybrid":
+		// isRemote is also true for hybrid jobs, so it only counts without a workplace type.
+		switch workplace := j.str("workplaceType"); {
+		case workplace == "Hybrid":
 			remote = string(model.RemoteHybrid)
-		case j.str("workplaceType") == "OnSite":
+		case workplace == "OnSite":
 			remote = string(model.RemoteOnsite)
+		case workplace == "Remote", j.bool("isRemote"):
+			remote = string(model.RemoteRemote)
 		}
 		out = append(out, model.RawJob{
 			Source:         "ashby",
@@ -197,8 +210,12 @@ func fetchRecruitee(ctx context.Context, c *Client, s model.Source) ([]model.Raw
 	if err != nil {
 		return nil, err
 	}
+	postings, err := asObject(data).list("offers")
+	if err != nil {
+		return nil, err
+	}
 	var out []model.RawJob
-	for _, j := range asObject(data).objects("offers") {
+	for _, j := range postings {
 		salary := j.obj("salary")
 		location := firstOf(j.str("location"), joinNonEmpty(", ", j.str("city"), j.str("country")))
 		remote := detectRemote(location)
@@ -240,7 +257,10 @@ func fetchSmartRecruiters(ctx context.Context, c *Client, s model.Source) ([]mod
 		if err != nil {
 			return out, err
 		}
-		page := asObject(data).objects("content")
+		page, err := asObject(data).list("content")
+		if err != nil {
+			return out, err
+		}
 		for _, j := range page {
 			loc, id := j.obj("location"), j.str("id")
 			remote := string(model.RemoteUnknown)
@@ -270,10 +290,10 @@ func fetchSmartRecruiters(ctx context.Context, c *Client, s model.Source) ([]mod
 			}
 		}
 		if len(page) < pageSize {
-			break
+			return out, nil
 		}
 	}
-	return out, nil
+	return out, fmt.Errorf("stopped after %d postings", maxPostings)
 }
 
 func smartRecruitersDescription(sections object) string {
@@ -293,8 +313,12 @@ func fetchWorkable(ctx context.Context, c *Client, s model.Source) ([]model.RawJ
 		return nil, err
 	}
 	account := asObject(data)
+	postings, err := account.list("jobs")
+	if err != nil {
+		return nil, err
+	}
 	var out []model.RawJob
-	for _, j := range account.objects("jobs") {
+	for _, j := range postings {
 		remote := detectRemote(j.str("city"))
 		if j.bool("telecommuting") {
 			remote = string(model.RemoteRemote)

@@ -29,23 +29,19 @@ func (s *Store) ListSources() ([]model.Source, error) {
 	return out, rows.Err()
 }
 
-// SaveSources adds sources, or updates the ones already known by type and board
-// (ignoring case). It returns how many were new.
-func (s *Store) SaveSources(sources []model.Source) (added int, err error) {
-	err = s.WithTx(func(tx *sql.Tx) error {
+// SaveSources updates the sources that have an ID and inserts the others.
+func (s *Store) SaveSources(sources []model.Source) error {
+	return s.WithTx(func(tx *sql.Tx) error {
 		for _, src := range sources {
-			var id int64
-			err := tx.QueryRow("SELECT id FROM sources WHERE type = ? AND lower(board) = lower(?)", src.Type, src.Board).Scan(&id)
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				added++
+			var err error
+			if src.ID == 0 {
 				_, err = tx.Exec(`INSERT INTO sources (type, board, company, eu, follow_links, max_links, company_domain, enabled, created_at)
 				  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 					src.Type, src.Board, src.Company, src.EU, src.FollowLinks, src.MaxLinks, src.CompanyDomain, src.Enabled, NowISO())
-			case err == nil:
-				_, err = tx.Exec(`UPDATE sources SET board = ?, company = COALESCE(NULLIF(?, ''), company), eu = ?, follow_links = ?,
-				  max_links = ?, company_domain = COALESCE(NULLIF(?, ''), company_domain), enabled = ? WHERE id = ?`,
-					src.Board, src.Company, src.EU, src.FollowLinks, src.MaxLinks, src.CompanyDomain, src.Enabled, id)
+			} else {
+				_, err = tx.Exec(`UPDATE sources SET board = ?, company = ?, eu = ?, follow_links = ?, max_links = ?, company_domain = ?, enabled = ?
+				  WHERE id = ?`,
+					src.Board, src.Company, src.EU, src.FollowLinks, src.MaxLinks, src.CompanyDomain, src.Enabled, src.ID)
 			}
 			if err != nil {
 				return fmt.Errorf("%s/%s: %w", src.Type, src.Board, err)
@@ -53,7 +49,6 @@ func (s *Store) SaveSources(sources []model.Source) (added int, err error) {
 		}
 		return nil
 	})
-	return added, err
 }
 
 func (s *Store) SetSourceEnabled(id int64, enabled bool) error {
@@ -64,12 +59,17 @@ func (s *Store) DeleteSource(id int64) error {
 	return s.changeSource(id, "DELETE FROM sources WHERE id = ?", id)
 }
 
-// RecordScrape stores the outcome of a scrape. After a failure the last known count is kept.
+// RecordScrape stores the outcome of a scrape. When it failed without finding anything,
+// the last known count is kept.
 func (s *Store) RecordScrape(id int64, count int, scrapeErr error) error {
+	var message *string
 	if scrapeErr != nil {
-		return s.changeSource(id, "UPDATE sources SET last_scraped_at = ?, last_error = ? WHERE id = ?", NowISO(), scrapeErr.Error(), id)
+		m := scrapeErr.Error()
+		message = &m
 	}
-	return s.changeSource(id, "UPDATE sources SET last_scraped_at = ?, last_count = ?, last_error = NULL WHERE id = ?", NowISO(), count, id)
+	return s.changeSource(id, `UPDATE sources SET last_scraped_at = ?, last_error = ?,
+	  last_count = CASE WHEN ? THEN last_count ELSE ? END WHERE id = ?`,
+		NowISO(), message, scrapeErr != nil && count == 0, count, id)
 }
 
 func (s *Store) changeSource(id int64, query string, args ...any) error {

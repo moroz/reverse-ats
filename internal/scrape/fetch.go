@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -119,6 +120,15 @@ func (o object) objects(key string) []object {
 	return out
 }
 
+// list returns an array that a job board always sends. Its absence means the response
+// is an error or the API changed, not that the board is empty.
+func (o object) list(key string) ([]object, error) {
+	if _, ok := o[key].([]any); !ok {
+		return nil, fmt.Errorf("unexpected response: no %q list", key)
+	}
+	return o.objects(key), nil
+}
+
 // str returns a string or number field as text.
 func (o object) str(key string) string {
 	switch v := o[key].(type) {
@@ -138,7 +148,7 @@ func (o object) bool(key string) bool {
 // num returns a numeric field, given as a number or a numeric string. Zero reads as absent.
 func (o object) num(key string) *float64 {
 	f, err := json.Number(o.str(key)).Float64()
-	if err != nil || f == 0 {
+	if err != nil || f == 0 || math.IsNaN(f) || math.IsInf(f, 0) {
 		return nil
 	}
 	return &f

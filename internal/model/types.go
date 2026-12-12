@@ -173,6 +173,9 @@ type Source struct {
 	LastError     *string `json:"lastError,omitempty"`
 }
 
+// Key identifies a source. Boards are matched without regard to case.
+func (s Source) Key() string { return s.Type + "/" + strings.ToLower(s.Board) }
+
 // RawJob is the JSONL ingestion contract honored by all external collectors.
 type RawJob struct {
 	Source         string   `json:"source"`
