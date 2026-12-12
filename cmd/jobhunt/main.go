@@ -20,6 +20,7 @@ import (
 
 	"github.com/labstack/echo/v5"
 	jobhunt "github.com/moroz/reverse-ats"
+	"github.com/moroz/reverse-ats/internal/apply"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
@@ -56,6 +57,8 @@ CRM & Web UI
                                     show the next job(s) to apply to (queue_rank first, then shortlisted by score, skipping active duplicate companies)
   queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
                                     inspect or manage the explicit application queue in the DB
+  apply [<id | next> ...] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
+                                    launch visible Chromium via Playwright to prefill ATS forms from DB + config/applicant-profile.jsonc (never clicks Submit)
   list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
@@ -160,6 +163,8 @@ func run(args []string) error {
 		cmdErr = cmdNext(st, rest)
 	case "queue":
 		cmdErr = cmdQueue(st, rest)
+	case "apply":
+		cmdErr = cmdApply(ctx, st, paths, rest)
 	case "show":
 		cmdErr = cmdShow(st, rest)
 	case "add":
@@ -761,6 +766,81 @@ func cmdQueue(st *store.Store, args []string) error {
 	default:
 		return fmt.Errorf("unknown queue subcommand %q (use list, set, add, remove, or clear)", sub)
 	}
+}
+
+func cmdApply(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
+	cvPath := fs.String("cv", "", "path to CV PDF (default: applicant-profile cvPath or cv/cv-generic.pdf)")
+	chromiumPath := fs.String("chromium", "", "path to Chromium/Chrome executable")
+	answersFile := fs.String("answers-json", "", "optional extra answers JSON file keyed by job ID")
+	installDriver := fs.Bool("install", false, "install Playwright Go protocol driver")
+	fetchForm := fs.Bool("fetch-form", false, "fetch & save ATS form schema into DB and print fields without opening Chromium")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+
+	var jobIDs []int64
+	for _, a := range fs.Args() {
+		if strings.EqualFold(a, "next") {
+			rows, err := st.ListNextQueue(1, false)
+			if err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				return errors.New("no open jobs in queue")
+			}
+			jobIDs = append(jobIDs, rows[0].ID)
+			continue
+		}
+		id, err := strconv.ParseInt(a, 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid job id %q (pass numeric id or 'next')", a)
+		}
+		jobIDs = append(jobIDs, id)
+	}
+	if len(jobIDs) == 0 && !*installDriver {
+		return errors.New("usage: jobhunt apply <id | next> [...] [--fetch-form] [--install] [--cv PATH]")
+	}
+
+	var extraAnswers map[int64]map[string]any
+	if *answersFile != "" {
+		raw, err := os.ReadFile(*answersFile)
+		if err != nil {
+			return err
+		}
+		var byStr map[string]map[string]any
+		if err := json.Unmarshal(raw, &byStr); err != nil {
+			return fmt.Errorf("parse %s: %w", *answersFile, err)
+		}
+		extraAnswers = make(map[int64]map[string]any, len(byStr))
+		for k, v := range byStr {
+			if id, err := strconv.ParseInt(k, 10, 64); err == nil && id > 0 {
+				extraAnswers[id] = v
+			}
+		}
+	}
+
+	var prof config.ApplicantProfile
+	if len(jobIDs) > 0 {
+		var err error
+		prof, err = config.LoadApplicantProfile(paths)
+		if err != nil {
+			return fmt.Errorf("%w (see config/applicant-profile.example.jsonc)", err)
+		}
+	}
+	profileCfg := config.LoadProfileOptional(paths)
+
+	_, err := apply.Stage(ctx, st, paths, prof, apply.Options{
+		JobIDs:        jobIDs,
+		CVPath:        *cvPath,
+		CVPrefix:      profileCfg.EffectiveCVPrefix(),
+		ChromiumPath:  *chromiumPath,
+		ExtraAnswers:  extraAnswers,
+		InstallDriver: *installDriver,
+		FetchFormOnly: *fetchForm,
+		Out:           os.Stdout,
+	})
+	return err
 }
 
 func cmdShow(st *store.Store, args []string) error {

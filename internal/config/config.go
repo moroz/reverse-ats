@@ -136,6 +136,62 @@ type InboxConfig struct {
 	StoreEmails      *bool             `json:"storeEmails,omitempty"`
 }
 
+type SalaryTiers struct {
+	High int `json:"high,omitempty"`
+	Mid  int `json:"mid,omitempty"`
+	NL   int `json:"nl,omitempty"`
+}
+
+// ApplicantProfile holds verified personal facts used by `jobhunt apply` to prefill forms.
+// Stored in gitignored config/applicant-profile.jsonc.
+type ApplicantProfile struct {
+	FirstName                      string      `json:"firstName"`
+	LastName                       string      `json:"lastName"`
+	FullName                       string      `json:"fullName"`
+	LegalFullName                  string      `json:"legalFullName,omitempty"`
+	Email                          string      `json:"email,omitempty"`
+	EmailDomain                    string      `json:"emailDomain,omitempty"`
+	EmailMode                      string      `json:"emailMode,omitempty"` // per-company | static
+	Phone                          string      `json:"phone,omitempty"`
+	City                           string      `json:"city,omitempty"`
+	Country                        string      `json:"country,omitempty"`
+	LocationDisplay                string      `json:"locationDisplay,omitempty"`
+	Timezone                       string      `json:"timezone,omitempty"`
+	MailingAddress                 string      `json:"mailingAddress,omitempty"`
+	PassportCountry                string      `json:"passportCountry,omitempty"`
+	CurrentCompany                 string      `json:"currentCompany,omitempty"`
+	CVPath                         string      `json:"cvPath,omitempty"`
+	PreferredLocations             []string    `json:"preferredLocations,omitempty"`
+	EUCitizen                      bool        `json:"euCitizen,omitempty"`
+	AuthorizedInNL                 bool        `json:"authorizedInNL,omitempty"`
+	AuthorizedInEU                 bool        `json:"authorizedInEU,omitempty"`
+	RequiresVisaSponsorship        bool        `json:"requiresVisaSponsorship,omitempty"`
+	Over18                         bool        `json:"over18,omitempty"`
+	InFullTimeEducation            bool        `json:"inFullTimeEducation,omitempty"`
+	GitHub                         string      `json:"github,omitempty"`
+	LinkedIn                       string      `json:"linkedin,omitempty"`
+	Website                        string      `json:"website,omitempty"`
+	YouTube                        string      `json:"youtube,omitempty"`
+	NoticePeriod                   string      `json:"noticePeriod,omitempty"`
+	EarliestStartDate              string      `json:"earliestStartDate,omitempty"`
+	AvailableImmediately           bool        `json:"availableImmediately,omitempty"`
+	WillingToRelocateAbroad        bool        `json:"willingToRelocateAbroad,omitempty"`
+	YearsExperienceTotal           int         `json:"yearsExperienceTotal,omitempty"`
+	YearsReactTypeScript           int         `json:"yearsReactTypeScript,omitempty"`
+	YearsRubyOnRails               int         `json:"yearsRubyOnRails,omitempty"`
+	YearsGo                        int         `json:"yearsGo,omitempty"`
+	Languages                      []string    `json:"languages,omitempty"`
+	EnglishProficiency             string      `json:"englishProficiency,omitempty"`
+	UsesAIDaily                    bool        `json:"usesAiDaily,omitempty"`
+	ComfortableLiveCodingWithoutAI bool        `json:"comfortableLiveCodingWithoutAi,omitempty"`
+	ConsentToAIEvaluation          bool        `json:"consentToAiEvaluation,omitempty"`
+	FintechInsurtechExperience     bool        `json:"fintechInsurtechExperience,omitempty"`
+	UsedElevenLabs                 bool        `json:"usedElevenLabs,omitempty"`
+	SalaryFloorEurYear             int         `json:"salaryFloorEurYear,omitempty"`
+	SalaryTierAnnualEur            SalaryTiers `json:"salaryTierAnnualEur,omitempty"`
+	SalaryMonthlyGrossNlEur        int         `json:"salaryMonthlyGrossNlEur,omitempty"`
+}
+
 var trailingCommaRE = regexp.MustCompile(`,(\s*[}\]])`)
 
 // StripJSONC strips // line comments, /* block comments */, and trailing commas while preserving strings.
@@ -267,6 +323,10 @@ func LoadInbox(paths Paths) (InboxConfig, error) {
 		return InboxConfig{}, nil
 	}
 	return LoadConfigFile[InboxConfig](paths, "inbox")
+}
+
+func LoadApplicantProfile(paths Paths) (ApplicantProfile, error) {
+	return LoadConfigFile[ApplicantProfile](paths, "applicant-profile")
 }
 
 func SecretsPath() string {

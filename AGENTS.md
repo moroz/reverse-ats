@@ -8,6 +8,7 @@
   - Run `jobhunt next` (or `jobhunt next -n 10` / `jobhunt queue`) to see the next job to apply to (respects explicit `queue_rank`, falls back to shortlisted score, and automatically skips companies with active applications).
   - Manage queue order with `jobhunt queue set <ids...>`, `jobhunt queue add [--top] <ids...>`, `jobhunt queue remove <ids...>`, and `jobhunt queue clear`.
   - Store all per-job application records (direct `apply_url`, `ats_type`, `email_alias`, `salary_ask`, `form_schema_json`, `answers_json`, `cover_letter`, `notes`) in the DB with `jobhunt app set <id> ...` and inspect them with `jobhunt app show <id>` or `jobhunt show <id>`.
+  - Inspect a posting's ATS questions with `jobhunt apply --fetch-form <id | next>` and prefill visible Chromium forms with `jobhunt apply <id | next>` (never submits; leaves consent, legal signatures, CAPTCHAs, and Submit to the user).
 - Feed job offers into the ATS by writing JSONL matching `schemas/job.schema.json` to `data/raw/` and running `jobhunt ingest` (or piping JSONL to `jobhunt ingest -`).
 - In agent mode (`config/llm.jsonc` → `"provider": "agent"`), score batches: run `jobhunt triage export`, write the scored JSON array to the path it prints, then run `jobhunt triage import <file>`.
 - Run `go test ./...` after any Go code change, and `pnpm --dir web build` before rebuilding the binary after any frontend change.
