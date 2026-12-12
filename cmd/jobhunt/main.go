@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"github.com/labstack/echo/v5"
-	jobhunt "github.com/moroz/reverse-ats"
+	"github.com/mattn/go-isatty"
 	"github.com/moroz/reverse-ats/internal/apply"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
@@ -27,6 +27,7 @@ import (
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/server"
+	"github.com/moroz/reverse-ats/internal/setup"
 	"github.com/moroz/reverse-ats/internal/store"
 	"github.com/moroz/reverse-ats/internal/triage"
 	"github.com/moroz/reverse-ats/web"
@@ -37,7 +38,9 @@ var version = "0.1.0"
 const helpText = `jobhunt — local-first reverse ATS (single-binary Go CLI + web UI)
 
 Pipeline
-  init                              create config/*.toml, prompts/triage.md, data/, secrets.env, and DB
+  init [dir] [--yes] [--harness agy,claude,codex] [--storage sqlite|turso] [--no-git] [--no-mise]
+                                    interactive Bubble Tea setup wizard (first run or TTY) to create a personal job-search repo
+  doctor [--json]                   verify git, mise, Playwright/Chromium, harness CLIs, TOML configs, and secrets permissions
   run [--limit N] [--no-mark]       ingest → prefilter → triage → shortlist
   scrape [--source S] [--no-ingest]
                                     collect postings into data/raw/*.jsonl and ingest them
@@ -121,8 +124,20 @@ func newLogger(levelStr, formatStr string) *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts))
 }
 
+func isInteractiveTTY() bool {
+	return isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
+}
+
 func run(args []string) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 {
+		paths := config.ResolvePaths()
+		if isInteractiveTTY() && !setup.IsWorkspaceInitialized(paths.Home) {
+			return cmdInit("--wizard")
+		}
+		fmt.Print(helpText)
+		return nil
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Print(helpText)
 		return nil
 	}
@@ -134,7 +149,9 @@ func run(args []string) error {
 		fmt.Printf("jobhunt %s\n", version)
 		return nil
 	case "init":
-		return cmdInit()
+		return cmdInit(rest...)
+	case "doctor":
+		return cmdDoctor(rest)
 	}
 
 	paths := config.ResolvePaths()
@@ -250,86 +267,118 @@ func requiresLocalSync(cmd string) bool {
 	}
 }
 
-func cmdInit() error {
-	paths := config.ResolvePaths()
-	for _, dir := range []string{paths.ConfigDir, paths.RawDir, paths.PromptDir, filepath.Join(paths.Home, "schemas")} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
+func cmdInit(args ...string) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	dirFlag := fs.String("dir", "", "target workspace directory (default: JOBHUNT_HOME or current directory)")
+	harnessFlag := fs.String("harness", "", "comma-separated AI harnesses to scaffold: agy,claude,codex")
+	storageFlag := fs.String("storage", "sqlite", "database backend: sqlite | turso")
+	triageFlag := fs.String("triage", "agent", "triage LLM provider: agent | anthropic | openai | command")
+	noGit := fs.Bool("no-git", false, "skip git init")
+	noMise := fs.Bool("no-mise", false, "skip mise.toml")
+	nonInteractive := fs.Bool("non-interactive", false, "skip the interactive TUI wizard")
+	yesFlag := fs.Bool("yes", false, "accept defaults without launching the TUI wizard")
+	wizardFlag := fs.Bool("wizard", false, "launch the interactive TUI setup wizard")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
 	}
 
-	writeIfMissing := func(dst string, data []byte, label string) error {
-		if _, err := os.Stat(dst); err == nil {
+	paths := config.ResolvePaths()
+	targetDir := strings.TrimSpace(*dirFlag)
+	if targetDir == "" && fs.NArg() > 0 {
+		targetDir = fs.Arg(0)
+	}
+	if targetDir == "" {
+		targetDir = paths.Home
+	}
+
+	hasScriptedFlags := *yesFlag || *nonInteractive || *harnessFlag != "" || *dirFlag != "" || fs.NArg() > 0 || *noGit || *noMise || *storageFlag != "sqlite" || *triageFlag != "agent"
+	useWizard := (*wizardFlag || (!hasScriptedFlags && isInteractiveTTY())) && !*nonInteractive && !*yesFlag
+
+	var opts setup.Options
+	if useWizard {
+		defaultDisplay := "."
+		if *dirFlag != "" || fs.NArg() > 0 {
+			defaultDisplay = targetDir
+		} else if envHome := strings.TrimSpace(os.Getenv("JOBHUNT_HOME")); envHome != "" {
+			defaultDisplay = envHome
+		}
+		chosen, canceled, err := setup.RunWizard(defaultDisplay)
+		if err != nil {
+			return err
+		}
+		if canceled {
+			fmt.Println("Setup canceled. Run `jobhunt init` when ready or `jobhunt --help` to see all commands.")
 			return nil
 		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			return err
+		opts = chosen
+	} else if !hasScriptedFlags {
+		// Non-TTY bare `jobhunt init` preserves minimal config/prompt/schema/DB scaffolding.
+		opts = setup.Options{
+			Dir:     targetDir,
+			Minimal: true,
 		}
-		fmt.Fprintf(os.Stderr, "created %s\n", label)
-		return nil
+	} else {
+		opts = setup.DefaultOptions(targetDir)
+		opts.InitGit = !*noGit
+		opts.CreateMiseTOML = !*noMise
+		opts.StorageMode = strings.ToLower(strings.TrimSpace(*storageFlag))
+		opts.LLMProvider = strings.ToLower(strings.TrimSpace(*triageFlag))
+		if strings.TrimSpace(*harnessFlag) != "" {
+			var harnesses []setup.Harness
+			for _, part := range strings.Split(*harnessFlag, ",") {
+				switch h := setup.Harness(strings.ToLower(strings.TrimSpace(part))); h {
+				case setup.HarnessAgy, setup.HarnessClaude, setup.HarnessCodex:
+					harnesses = append(harnesses, h)
+				case "":
+				default:
+					return fmt.Errorf("unknown harness %q (expected agy, claude, or codex)", part)
+				}
+			}
+			opts.Harnesses = harnesses
+		}
 	}
 
-	for _, c := range []struct {
-		name    string
-		example []byte
-	}{
-		{"profile", jobhunt.ProfileExampleTOML},
-		{"llm", jobhunt.LLMExampleTOML},
-		{"inbox", jobhunt.InboxExampleTOML},
-	} {
-		// Writing defaults here would hide the settings still in the old file.
-		if config.NeedsConversion(paths, c.name) {
-			fmt.Fprintf(os.Stderr, "warning: config/%s.jsonc is no longer read; convert it to config/%s.toml (not creating a default)\n", c.name, c.name)
-			continue
-		}
-		if err := writeIfMissing(filepath.Join(paths.ConfigDir, c.name+".toml"), c.example, "config/"+c.name+".toml"); err != nil {
-			return err
-		}
-	}
-	if err := writeIfMissing(filepath.Join(paths.PromptDir, "triage.md"), []byte(jobhunt.DefaultTriagePrompt), "prompts/triage.md"); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(paths.Home, "schemas", "job.schema.json"), jobhunt.JobSchemaJSON, "schemas/job.schema.json"); err != nil {
-		return err
-	}
-
-	secretsPath := config.SecretsPath()
-	if _, err := os.Stat(secretsPath); errors.Is(err, os.ErrNotExist) {
-		if err := os.MkdirAll(filepath.Dir(secretsPath), 0o700); err != nil {
-			return err
-		}
-		tmpl := `# jobhunt secrets: keep OUT of your repo and out of reach of agents
-# Option A — Fastmail JMAP (Read-only Mail token, or Read+Write if archiveHandled is enabled):
-# FASTMAIL_API_TOKEN=fmu1-...
-# Option B — IMAP (Fastmail: imap.fastmail.com, Gmail: imap.gmail.com):
-# IMAP_HOST=imap.fastmail.com
-# IMAP_USER=you@example.com
-# IMAP_PASSWORD=<app password>
-# IMAP_MAILBOXES=INBOX,Archive
-# INBOX_ALIAS_DOMAIN=example.dev
-# Compress & encrypt matched job emails in the DB (per-row BLAKE3 + ChaCha20-Poly1305):
-# JOBHUNT_SECRET_KEY_BASE=<32+ random bytes, e.g. openssl rand -base64 32>
-# ANTHROPIC_API_KEY=
-# OPENAI_API_KEY=
-`
-		if err := os.WriteFile(secretsPath, []byte(tmpl), 0o600); err != nil {
-			return err
-		}
-		_ = os.Chmod(secretsPath, 0o600)
-		fmt.Fprintf(os.Stderr, "created %s (chmod 600)\n", secretsPath)
-	}
-
-	st, err := store.Open(store.OpenOptions{DefaultPath: paths.DBPath})
+	res, err := setup.Apply(opts)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	if st.Backend == store.BackendTurso {
-		if err := st.EnsureSchema(); err != nil {
-			return err
+	if opts.Minimal {
+		for _, c := range res.Created {
+			fmt.Fprintf(os.Stderr, "created %s\n", c)
 		}
+		for _, w := range res.Warnings {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", w)
+		}
+		fmt.Println("Ready. Edit config/profile.toml and config/llm.toml, drop JSONL files into data/raw/, then run: jobhunt run")
+		return nil
 	}
-	fmt.Println("Ready. Edit config/profile.toml and config/llm.toml, drop JSONL files into data/raw/, then run: jobhunt run")
+
+	outPaths := config.Paths{
+		Home:      res.Dir,
+		ConfigDir: filepath.Join(res.Dir, "config"),
+		DataDir:   filepath.Join(res.Dir, "data"),
+		RawDir:    filepath.Join(res.Dir, "data", "raw"),
+		PromptDir: filepath.Join(res.Dir, "prompts"),
+		DBPath:    res.DBPath,
+	}
+	rep := setup.RunDoctor(outPaths, opts.Harnesses)
+	fmt.Print(setup.RenderSetupSummary(res, opts, rep))
+	return nil
+}
+
+func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	paths := config.ResolvePaths()
+	rep := setup.RunDoctor(paths, nil)
+	if *asJSON {
+		printJSON(rep)
+		return nil
+	}
+	fmt.Print(setup.RenderDoctor(rep))
 	return nil
 }
 

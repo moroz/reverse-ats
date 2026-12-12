@@ -1,57 +1,86 @@
 # jobhunt
 
-A single-binary, local-first **reverse ATS** written in Go with an embedded React web UI.
+A single-binary, local-first **reverse ATS** written in Go with an embedded React web UI and an interactive Bubble Tea setup wizard.
 
-`jobhunt` manages your job offers — it **does not** auto-apply. It collects postings from the job boards you list, or you feed them in via the open JSONL contract (`schemas/job.schema.json`), HTTP API, or manual entry; `jobhunt` **deduplicates**, **prefilters** with deterministic rules, **triages** with your chosen LLM (or coding agent), gives you a fast **reverse-ATS CRM & Kanban web UI** for the 10–20 roles you actually apply to, and runs a **privacy-gated inbox scan** (Fastmail/JMAP or IMAP) to pick up rejections and interview invites—and optionally archive handled confirmations and rejections out of INBOX.
+`jobhunt` is the open-source engine — your personal job search lives in its own private Git repository (configs, prompts, CV sources, and AI agent instructions). `jobhunt` **does not** auto-apply. It scrapes the job boards you track, deduplicates and prefilters postings with deterministic rules, scores them with your LLM or coding agent (`agy`, `claude`, `codex`), tracks your application queue and prepared answers in SQLite/Turso, optionally prefills ATS forms in a visible Chromium window (`jobhunt apply`, never clicking Submit), and runs a privacy-gated inbox scan (Fastmail JMAP or IMAP) with optional encrypted email storage.
+
+## Engine vs. Personal Workspace
+
+Keep the `jobhunt` binary separate from your private job-search records:
+
+```
+jobhunt (this repo / compiled binary on PATH)
+  └── Engine: scraper, dedup, prefilter, triage, CRM SPA, Playwright prefill, inbox scanner
+
+my-job-search/ (your private Git repo, created by the setup wizard)
+  ├── AGENTS.md / CLAUDE.md       # agent workflow & guardrails (agy / claude / codex)
+  ├── .claude/settings.json       # denies secret-file reads in Claude Code
+  ├── .agents/rules/jobhunt.md    # Antigravity workspace rules
+  ├── mise.toml                   # task runner (`mise run crm|next|scrape|inbox|doctor`)
+  ├── .gitignore                  # keeps data/, applicant-profile.toml, PDFs, *.env out of Git
+  ├── config/
+  │   ├── profile.toml            # target roles, hard rules, salary floor, triage rubric
+  │   ├── llm.toml                # `agent` (no API key), Anthropic, OpenAI/Ollama, or command
+  │   ├── inbox.toml              # Fastmail JMAP / IMAP + per-company email alias matching
+  │   └── applicant-profile.toml  # gitignored personal facts for `jobhunt apply`
+  ├── prompts/triage.md
+  ├── cv/                         # canonical CV source (Typst/LaTeX/Markdown); PDFs gitignored
+  └── data/                       # gitignored SQLite DB / Turso replica / Unix socket
+
+~/.config/jobhunt/secrets.env     # chmod 600, OUTSIDE your repo, never read by agents
+```
 
 ## Highlights
 
-- **Single self-contained binary** for Linux, macOS, and Windows (`CGO_ENABLED=0`, pure-Go SQLite via `modernc.org/sqlite`, embedded React/Vite SPA via `//go:embed`).
-- **Local SQLite or remote Turso/libSQL** — works out of the box with a local WAL SQLite file (`data/jobhunt.db`), or syncs to Turso via a zero-CGO pure-Go Hrana v2 HTTP driver (`TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`).
-- **Job board scraping** — reads the public APIs of Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, and Workable, plus careers pages with schema.org job data.
-- **Bring-your-own-ingestion** — drop `.jsonl` files into `data/raw/`, pipe JSONL into `jobhunt ingest -`, POST to `/api/ingest`, or add jobs manually in the UI/CLI.
-- **Anti-spam by design** — deterministic prefiltering before LLM scoring, manual applications only, and company history surfacing ("Reapply ×N" & prior outcomes at the same employer).
-- **Privacy-gated inbox scan** — 3-stage JMAP/IMAP scanner that only fetches `From` (plus optional per-company recipient alias headers) across your mailbox, fetches subjects/bodies *only* for applied employers, classifies locally with EN/NL regexes, archives high-confidence confirmations and rejections out of INBOX (while keeping interview invites in INBOX), and verifies zero canary leaks at the protocol level.
+- **Single self-contained binary** for Linux (`amd64`/`arm64`), macOS (`amd64`/`arm64`), and Windows (`amd64`) — `CGO_ENABLED=0`, pure-Go SQLite (`modernc.org/sqlite`), embedded React/Vite SPA (`//go:embed`), and pure-Go Turso sync (`tursogo`).
+- **Interactive Bubble Tea setup wizard** — running `jobhunt` for the first time in an empty folder (or `jobhunt init`) walks you through workspace creation, `git init`, choosing your coding agent harness (`agy`, `claude`, `codex`), profile basics, `mise.toml`, and a `jobhunt doctor` toolchain check.
+- **Local-first SQLite or Turso Cloud sync** — uses local WAL SQLite (`data/jobhunt.db`) out of the box, or a local `tursogo` replica (`data/turso-sync.db`) with background pull/push in `jobhunt crm` and instant CLI sharing over a `0600` Unix domain socket (`data/jobhunt.sock`, ~12ms offline).
+- **Native Go job board scraping** — reads the public APIs of Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, and Workable, plus careers pages with `schema.org/JobPosting` JSON-LD (`jobhunt detect-ats`, `jobhunt sources`, `jobhunt scrape`).
+- **DB-backed queue & application records** — `jobhunt next`, `jobhunt queue`, and `jobhunt app` keep queue priority, direct ATS URLs, email aliases, salary asks, form schemas, and drafted answers in SQLite/Turso rather than markdown notes.
+- **Assisted Playwright form prefill (`jobhunt apply`)** — inspects ATS form schemas (`--fetch-form`) and launches a visible Chromium window to prefill Ashby, Greenhouse, Recruitee, Lever, and Teamtailor forms from the DB + `config/applicant-profile.toml`. Never submits, touches CAPTCHAs, or auto-checks consent/legal fields.
+- **Privacy-gated inbox scan & encrypted email storage** — 3-stage JMAP/IMAP scanner checking routing headers first, classifying locally with EN/NL rules, optionally archiving handled confirmations and rejections out of INBOX, and compressing + encrypting matched emails at rest using per-row keys derived via BLAKE3 from `JOBHUNT_SECRET_KEY_BASE` with ChaCha20-Poly1305 AEAD (decrypted on demand in the local CRM UI). Alias-only agent review (`inbox export` / `inbox import`) never exports personal/non-alias mail.
 
 ```
-  jobhunt scrape / your collectors / JSONL / stdin / manual add
+  jobhunt scrape / detect-ats / JSONL / stdin / manual add
                        │
                        ▼
-           jobhunt ingest (dedup) ──► SQLite / Turso
-                       │
-                       ▼
-         prefilter (rules) ──► triage (LLM / agent) ──► shortlist
-                                                            │
-                                                            ▼
-               you ◄── embedded CRM (:4321) ◄───────────────┘
-                │                                           ▲
-                └─► apply manually ─► jobhunt applied <id>  │
-                                        jobhunt inbox ──────┘ (read-only JMAP/IMAP)
+           jobhunt ingest (dedup) ──► SQLite / Turso replica (tursogo)
+                       │                     ▲
+                       ▼                     │ (0600 Unix socket when CRM runs)
+         prefilter (rules) ──► triage (agent / LLM) ──► queue (`jobhunt next`)
+                                                             │
+                                                             ▼
+               you ◄── embedded CRM (:4321) ◄── `jobhunt apply` (prefill only)
+                │                                            ▲
+                └─► review & submit manually ─► `jobhunt applied <id>`
+                                                `jobhunt inbox` (JMAP/IMAP)
 ```
 
 ## Quick start
 
 ```sh
-# 1. Initialize workspace configs, prompts, schema, secrets template, and DB
-jobhunt init
+# 1. Create a new private job-search repository with the interactive wizard
+mkdir my-job-search && cd my-job-search
+jobhunt                      # first run launches the Bubble Tea wizard (or: jobhunt init)
 
-# 2. Edit your profile & LLM settings
-$EDITOR config/profile.toml
-$EDITOR config/llm.toml
-$EDITOR ~/.config/jobhunt/secrets.env   # chmod 600, outside your workspace
+#    …or run non-interactively with flags:
+jobhunt init --yes --dir ./my-job-search --harness agy,claude,codex
 
-# 3. Collect postings from companies you like
+# 2. Verify git, mise, Playwright/Chromium, harness CLIs, configs, and secrets
+jobhunt doctor
+
+# 3. Optional: install Playwright driver + Chromium for `jobhunt apply`
+jobhunt apply --install
+
+# 4. Discover and scrape company job boards
 jobhunt detect-ats https://example.com/careers --add
 jobhunt scrape
 
-#    …or feed offers in (JSONL files in data/raw/, explicit paths, or stdin)
-jobhunt ingest                          # reads data/raw/*.jsonl
-cat offers.jsonl | jobhunt ingest -     # or stream from stdin
-jobhunt ingest examples/sample-jobs.jsonl  # try with bundled sample postings
-
-# 4. Run the pipeline & open the embedded web UI
-jobhunt run                             # ingest → prefilter → triage → shortlist
-jobhunt crm                             # http://127.0.0.1:4321
+# 5. Run the pipeline, open the CRM, and start applying
+jobhunt run                  # ingest → prefilter → triage → shortlist
+jobhunt crm                  # http://127.0.0.1:4321 (+ Unix socket for CLI sharing)
+jobhunt next                 # show the next queued role
+jobhunt apply next           # prefill ATS form in visible Chromium for manual review
 ```
 
 ### Upgrading from JSONC
@@ -60,49 +89,41 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 
 ## Commands
 
-### Pipeline
-- `jobhunt init` — creates `config/*.toml`, `prompts/triage.md`, `schemas/job.schema.json`, `data/raw/`, `~/.config/jobhunt/secrets.env` (`0600`), and initializes the database.
+### Setup & Pipeline
+- `jobhunt init [dir] [--yes] [--harness agy,claude,codex] [--storage sqlite|turso] [--no-git] [--no-mise]` — launches the Bubble Tea setup wizard on a TTY (or scaffolds non-interactively with `--yes`) to create a separate personal job-search Git repository.
+- `jobhunt doctor [--json]` — checks Git, `mise`, Playwright/Chromium, harness CLIs (`agy`/`claude`/`codex`), TOML config validity, and `~/.config/jobhunt/secrets.env` permissions (without reading secret values).
 - `jobhunt run [--limit N] [--no-mark]` — runs `ingest → prefilter → triage → shortlist`.
-- `jobhunt scrape [--source S] [--no-ingest]` — collects postings into `data/raw/*.jsonl` and ingests them. `S` is `all` (default), `ats`, `careers`, or one source type such as `greenhouse`. One failing source does not stop the others.
-- `jobhunt sources [list] [--json]` — the job boards and careers pages that `scrape` reads, kept in the tracker database, with each one's last result.
-  - `sources add <type> <board | url> [--company C] [--eu] [--follow-links RE] [--max-links N] [--domain D]`. Types: `ashby`, `careers-page`, `greenhouse`, `lever`, `recruitee`, `smartrecruiters`, `workable`.
-  - `sources enable | disable | remove <id>...`, and `sources import <file.jsonl | ->` with one object per line, such as `{"type": "ashby", "board": "acme", "company": "Acme"}`.
-- `jobhunt detect-ats <careers-url> [--add] [--company C]` — finds which job board a company uses.
-- `jobhunt ingest [file.jsonl | - ...]` — validates, normalizes, and deduplicates JSONL postings (moving files from `data/raw/` to `data/raw/ingested/`).
+- `jobhunt scrape [--source S] [--no-ingest]` — collects postings into `data/raw/*.jsonl` and ingests them. `S` is `all` (default), `ats`, `careers`, or one source type such as `greenhouse`.
+- `jobhunt sources [list|add|import|enable|disable|remove]` — manages scraped boards in the tracker DB (`ashby`, `careers-page`, `greenhouse`, `lever`, `recruitee`, `smartrecruiters`, `workable`).
+- `jobhunt detect-ats <careers-url> [--add] [--company C]` — detects which ATS a company uses.
+- `jobhunt ingest [file.jsonl | - ...]` — validates, normalizes, and deduplicates JSONL postings.
 - `jobhunt dedup` — re-runs fuzzy duplicate merging across the full database.
 - `jobhunt prefilter [--all]` — applies deterministic hard rules from `config/profile.toml`.
-- `jobhunt triage [--limit N]` — scores passing postings using `anthropic`, `openai` (any OpenAI-compatible API including Ollama/LM Studio/OpenRouter), or `command` (any CLI reading stdin).
-- `jobhunt triage export [--limit N]` / `jobhunt triage import <results.json>` — file-based batch scoring for `provider = "agent"`.
+- `jobhunt triage [--limit N]` / `triage export` / `triage import <results.json>` — scores passing postings using `agent`, `anthropic`, `openai` (including Ollama/LM Studio/OpenRouter), or `command`.
 - `jobhunt shortlist [--n N] [--no-mark]` — exports the top N scored roles to `data/shortlist.md`.
 
-### CRM & Web UI
-- `jobhunt crm [--host 127.0.0.1] [--port 4321]` (alias `jobhunt serve`) — starts the embedded React web app:
-  - **Actionable Dashboard (`/dashboard`)**: live queue of interview invites, ambiguous replies, and unrecognized employer emails needing action, on-demand **Scan inbox** button, stale applications (14d+), top shortlisted roles ready to apply, and an audit feed of auto-handled & archived confirmations/rejections.
-  - **Workbench (`/`) & Pipeline (`/pipeline`)**: tabs, search, filters, sortable columns, bulk status updates, split-pane job detail with company history ("Reapply ×N"), and Kanban stage board.
-  - Bound to `127.0.0.1` by default, with DNS-rebinding `Host` checks and cross-origin mutation protection.
-  - Keyboard shortcuts in the workbench: `j`/`k` navigate, `Enter` open details, `o` open posting, `a` applied, `s` shortlist, `x` skip, `/` search, `Esc` close.
-- `jobhunt list [--status S] [--min N] [--limit N] [--json] [--fields a,b]`
-- `jobhunt show <id> [--json]`
-- `jobhunt add --url U --company C --title T [--location L] [--remote R] [--status S]`
-- `jobhunt applied <id> [<id> ...] [--note "..."]`
-- `jobhunt status <id> <status> [--note "..."]`
-- `jobhunt note <id> <text...>`
-- `jobhunt stats`
+### Queue, Applications, CRM & Web UI
+- `jobhunt crm [--host 127.0.0.1] [--port 4321] [--sync-interval 30s]` (alias `jobhunt serve`) — starts the embedded React web app (Actionable Dashboard, Workbench, Kanban Pipeline, encrypted email viewer, Application Record view), runs background Turso sync, and serves `data/jobhunt.sock` (`0600`) so concurrent CLI commands share the open DB in ~12ms.
+- `jobhunt sync [--pull] [--push] [--stats] [--json]` — pulls/pushes the local Turso sync replica (`data/turso-sync.db`).
+- `jobhunt next [-n N] [--include-duplicates] [--json]` — shows the next job(s) to apply to (`queue_rank` first, then shortlisted by score, skipping companies with active applications).
+- `jobhunt queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]` — manages explicit queue order in the DB.
+- `jobhunt app show <id>` / `app set <id> ...` / `app list` — stores per-job direct ATS URLs, email aliases, salary asks, CV variants, form schemas, drafted answers, cover letters, and notes in SQLite/Turso.
+- `jobhunt apply [<id | next> ...] [--fetch-form] [--install] [--cv PATH] [--chromium PATH]` — fetches ATS form schemas or launches visible Chromium via Playwright to prefill forms (never clicks Submit).
+- `jobhunt list`, `show`, `add`, `applied`, `status`, `note`, `stats` — core tracker operations.
 
 ### Privacy-gated Inbox Scan
-- `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--dry-run] [--llm-verify] [--json]`
-  - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` like `company@example.dev` or `plusAddress` like `alice+company@gmail.com` is configured). Unrelated emails never have their subject or body fetched, logged, or stored.
-  - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only.
-  - Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
-  - **Archiving handled outcomes (`archiveHandled = true` in `config/inbox.toml` or `--archive`):** moves high-confidence application confirmations (`received`) and rejections (`rejected`) out of `INBOX` into `Archive` (via JMAP `Email/set` patch or IMAP `UID MOVE` / `COPY+EXPUNGE`), without ever deleting mail, marking mail read, or touching interview invites (`next_step`) or unrelated messages. Pass `--no-archive` (or set `archiveHandled = false`) for strictly read-only mode (`EXAMINE` / no `Email/set`).
-  - Optional `--llm-verify` sends only matched, ambiguous emails after redacting emails, URLs, phone numbers, and IBANs.
+- `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--backfill] [--dry-run] [--llm-verify] [--json]`
+  - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` or `plusAddress` is configured).
+  - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only; Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
+  - When `JOBHUNT_SECRET_KEY_BASE` is set in `~/.config/jobhunt/secrets.env`, matched emails are gzip-compressed and encrypted per-row with BLAKE3 key derivation + ChaCha20-Poly1305 AEAD, decryptable on demand in the local CRM UI.
+- `jobhunt inbox list` / `inbox reclassify` / `inbox export` / `inbox import` — metadata listing, local regex reclassification, and strictly alias-gated agent review.
 
 ## Database configuration
 
 By default, `jobhunt` uses local SQLite at `$JOBHUNT_HOME/data/jobhunt.db` (defaulting `JOBHUNT_HOME` to the current working directory).
 
 - **Override local SQLite path:** `JOBHUNT_DB=/path/to/jobhunt.db`
-- **Use Turso / libSQL remotely:** set `TURSO_DATABASE_URL` (`libsql://...`) and `TURSO_AUTH_TOKEN` (or configure `~/.config/jobhunt/turso.json` / `JOBHUNT_TURSO_CONFIG`).
+- **Use Turso / libSQL with local-first sync:** set `TURSO_DATABASE_URL` (`libsql://...`) and `TURSO_AUTH_TOKEN` in `~/.config/jobhunt/secrets.env` (or `~/.config/jobhunt/turso.json`). `jobhunt` maintains a local `tursogo` replica at `data/turso-sync.db` and syncs automatically. Set `JOBHUNT_TURSO_MODE=http` to bypass the local replica and talk directly over Hrana v2 HTTP.
 
 ## Building from source
 
@@ -111,7 +132,7 @@ Requires Go 1.24+ and Node/pnpm (build-time only, for the embedded React SPA):
 ```sh
 make test        # run all Go unit & protocol-level privacy tests
 make build       # build web SPA + single Go binary -> bin/jobhunt
-make build-all   # cross-compile linux/darwin/windows (amd64 & arm64) -> dist/
+make build-all   # cross-compile linux/darwin/windows -> dist/
 ```
 
 Release archives for all platforms can be generated with [GoReleaser](https://goreleaser.com/) using `.goreleaser.yaml`.
