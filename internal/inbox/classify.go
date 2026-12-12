@@ -126,6 +126,10 @@ var (
 	// "if your profile matches, we will schedule a call" or "our hiring process includes a phone screen".
 	conditionalNextRE = regexp.MustCompile(`(if (your|there|we|our|it'?s)|should (your|there|we)|our (hiring|interview|recruitment|selection) process|what to expect|typically includes|high volume of applications|cannot respond to (every|all)|next step in our)`)
 
+	// conditionalRejectPrefixRE catches conditional clauses immediately preceding a rejection phrase
+	// inside confirmation emails (e.g. "if you are not selected, we'll keep your resume on file").
+	conditionalRejectPrefixRE = regexp.MustCompile(`\b(even if|if|in case|should|whether|in the event( that)?|als|indien|mocht(en)?|wanneer)\b[^.!?;:,\n]{0,40}$`)
+
 	collapseSpaceRE = regexp.MustCompile(`\s+`)
 	redactEmailRE   = regexp.MustCompile(`[\w.+-]+@[\w-]+\.[\w.-]+`)
 	redactURLRE     = regexp.MustCompile(`https?://\S+`)
@@ -145,9 +149,27 @@ func firstHit(res []*regexp.Regexp, t string) string {
 	return ""
 }
 
+func firstNonConditionalHit(res []*regexp.Regexp, t string) string {
+	for _, re := range res {
+		for _, loc := range re.FindAllStringIndex(t, -1) {
+			start, end := loc[0], loc[1]
+			lookbackStart := max(0, start-55)
+			if conditionalRejectPrefixRE.MatchString(t[lookbackStart:start]) {
+				continue
+			}
+			m := t[start:end]
+			if len([]rune(m)) > 80 {
+				return string([]rune(m)[:80])
+			}
+			return m
+		}
+	}
+	return ""
+}
+
 func Classify(subject, body string) Classification {
 	t := collapseSpaceRE.ReplaceAllString(strings.ToLower(normalize.StripDiacritics(subject+"\n"+body)), " ")
-	strong := firstHit(rejectStrong, t)
+	strong := firstNonConditionalHit(rejectStrong, t)
 	weak := firstHit(rejectWeak, t)
 	nDirect := firstHit(nextDirect, t)
 	nMod := firstHit(nextModerate, t)

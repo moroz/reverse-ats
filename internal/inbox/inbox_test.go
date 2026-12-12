@@ -915,6 +915,41 @@ func TestClassifierConfirmationFalsePositives(t *testing.T) {
 			wantLbl:  LabelRejected,
 			wantConf: "high",
 		},
+		{
+			name:     "Coder conditional 'if you are not selected' in confirmation",
+			subject:  "Thank you for applying to Coder",
+			body:     "We have received your application for Software Engineer. If you are not selected for this role, we will let you know and keep your resume on file.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Even if you are not selected disclaimer in confirmation",
+			subject:  "Application received",
+			body:     "Thanks for applying! Even if you are not selected to move forward with this opening, we may reach out about future roles.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Dutch conditional niet geselecteerd in confirmation",
+			subject:  "Bedankt voor je sollicitatie",
+			body:     "We hebben je sollicitatie ontvangen. Mocht je niet geselecteerd worden, dan ontvang je daar bericht van.",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Real rejection after unrelated leading if-clause",
+			subject:  "Your application",
+			body:     "If you applied recently, please note that we have decided not to proceed with your candidacy.",
+			wantLbl:  LabelRejected,
+			wantConf: "high",
+		},
+		{
+			name:     "Real unconditional not selected rejection",
+			subject:  "Application status update",
+			body:     "Thank you for applying. Unfortunately, you have not been selected for the Software Engineer role.",
+			wantLbl:  LabelRejected,
+			wantConf: "high",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
