@@ -27,12 +27,12 @@ func ResolveHarness(provider, harness string) (string, error) {
 		target = h
 	}
 	if target == "" || target == "auto" {
-		for _, candidate := range []string{"claude", "agy", "codex"} {
+		for _, candidate := range []string{"codex", "claude", "agy"} {
 			if _, err := exec.LookPath(candidate); err == nil {
 				return candidate, nil
 			}
 		}
-		return "", errors.New("no coding harness found on PATH (install claude, agy, or codex, or configure an API provider in config/llm.toml)")
+		return "", errors.New("no coding harness found on PATH (install codex, claude, or agy, or configure an API provider in config/llm.toml)")
 	}
 	switch target {
 	case "claude", "agy", "codex":
@@ -65,7 +65,7 @@ func BuildHarnessExec(provider, harness, modelName, prompt string) (bin string, 
 		args = append(args, "--print", prompt)
 		return "agy", args, "", nil
 	case "codex":
-		args = []string{"exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"}
+		args = []string{"exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "-c", "model_reasoning_effort=low"}
 		if modelName != "" {
 			args = append(args, "--model", modelName)
 		}
