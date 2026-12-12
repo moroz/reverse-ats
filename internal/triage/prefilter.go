@@ -265,7 +265,7 @@ type PrefilterResult struct {
 }
 
 func RunPrefilter(st *store.Store, p config.Profile, all bool) (PrefilterResult, error) {
-	q := "SELECT id, fingerprint, company, company_norm, title, title_norm, location, location_norm, remote, description, salary_min, salary_max, salary_currency, salary_period, company_domain, primary_url, posted_at, first_seen, last_seen, status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, updated_at FROM jobs WHERE status = 'new'"
+	q := "SELECT " + store.JobSelectColumns + " FROM jobs WHERE status = 'new'"
 	if !all {
 		q += " AND prefilter IS NULL"
 	}

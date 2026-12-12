@@ -267,7 +267,7 @@ func PendingTriage(st *store.Store, limit int) ([]model.JobRow, error) {
 	rows, err := st.DB.Query(
 		`SELECT id, fingerprint, company, company_norm, title, title_norm, location, location_norm, remote, description,
 		   salary_min, salary_max, salary_currency, salary_period, company_domain, primary_url, posted_at, first_seen, last_seen,
-		   status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, updated_at
+		   status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, queue_rank, updated_at
 		 FROM jobs WHERE status = 'new' AND prefilter = 'pass' AND score IS NULL
 		 ORDER BY first_seen DESC LIMIT ?`,
 		limit,
@@ -467,7 +467,7 @@ func Shortlist(st *store.Store, paths config.Paths, n int, mark bool) ([]model.J
 	rows, err := st.DB.Query(
 		`SELECT id, fingerprint, company, company_norm, title, title_norm, location, location_norm, remote, description,
 		   salary_min, salary_max, salary_currency, salary_period, company_domain, primary_url, posted_at, first_seen, last_seen,
-		   status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, updated_at
+		   status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, queue_rank, updated_at
 		 FROM jobs
 		 WHERE status IN ('new', 'shortlisted') AND score IS NOT NULL
 		 ORDER BY score DESC, first_seen DESC LIMIT ?`,

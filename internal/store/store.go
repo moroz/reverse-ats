@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   triaged_at TEXT,
   triage_model TEXT,
   applied_at TEXT,
+  queue_rank INTEGER,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_fp ON jobs(fingerprint);
@@ -304,7 +305,39 @@ func (s *Store) EnsureSchema() error {
 	if _, err := s.DB.Exec(SchemaSQL); err != nil {
 		return err
 	}
-	return s.ensureInboxEmailColumn()
+	if err := s.ensureInboxEmailColumn(); err != nil {
+		return err
+	}
+	return s.ensureJobsQueueColumn()
+}
+
+func (s *Store) ensureJobsQueueColumn() error {
+	rows, err := s.DB.Query("SELECT name FROM pragma_table_info('jobs')")
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "queue_rank" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if !hasCol {
+		if _, err := s.DB.Exec("ALTER TABLE jobs ADD COLUMN queue_rank INTEGER"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) ensureInboxEmailColumn() error {
@@ -366,11 +399,14 @@ func (s *Store) WithTx(fn func(tx *sql.Tx) error) error {
 	return nil
 }
 
-const jobSelectColumns = `id, fingerprint, company, company_norm, title, title_norm,
+// JobSelectColumns is the canonical column list matching ScanJobRow.
+const JobSelectColumns = `id, fingerprint, company, company_norm, title, title_norm,
   location, location_norm, remote, description,
   salary_min, salary_max, salary_currency, salary_period,
   company_domain, primary_url, posted_at, first_seen, last_seen,
-  status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, updated_at`
+  status, prefilter, score, triage_json, triaged_at, triage_model, applied_at, queue_rank, updated_at`
+
+const jobSelectColumns = JobSelectColumns
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -384,7 +420,7 @@ func ScanJobRow(sc rowScanner) (model.JobRow, error) {
 		&j.Location, &j.LocationNorm, &j.Remote, &j.Description,
 		&j.SalaryMin, &j.SalaryMax, &j.SalaryCurrency, &j.SalaryPeriod,
 		&j.CompanyDomain, &j.PrimaryURL, &j.PostedAt, &j.FirstSeen, &j.LastSeen,
-		&status, &j.Prefilter, &j.Score, &j.TriageJSON, &j.TriagedAt, &j.TriageModel, &j.AppliedAt, &j.UpdatedAt,
+		&status, &j.Prefilter, &j.Score, &j.TriageJSON, &j.TriagedAt, &j.TriageModel, &j.AppliedAt, &j.QueueRank, &j.UpdatedAt,
 	)
 	j.Status = model.Status(status)
 	return j, err
@@ -441,9 +477,10 @@ func (s *Store) SetStatus(id int64, status model.Status, actor, note string) err
 		_, err = tx.Exec(
 			`UPDATE jobs
 			 SET status = ?, updated_at = ?,
-			     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END
+			     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END,
+			     queue_rank = CASE WHEN ? IN ('new', 'shortlisted') THEN queue_rank ELSE NULL END
 			 WHERE id = ?`,
-			string(status), now, string(status), now, id,
+			string(status), now, string(status), now, string(status), id,
 		)
 		if err != nil {
 			return err
@@ -495,9 +532,10 @@ func (s *Store) BulkUpdateStatus(ids []int64, status model.Status, actor string)
 			_, err = tx.Exec(
 				`UPDATE jobs
 				 SET status = ?, updated_at = ?,
-				     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END
+				     applied_at = CASE WHEN ? = 'applied' AND applied_at IS NULL THEN ? ELSE applied_at END,
+				     queue_rank = CASE WHEN ? IN ('new', 'shortlisted') THEN queue_rank ELSE NULL END
 				 WHERE id = ?`,
-				string(status), now, string(status), now, id,
+				string(status), now, string(status), now, string(status), id,
 			)
 			if err != nil {
 				return err
@@ -1078,6 +1116,148 @@ func (s *Store) UpsertApplication(jobID int64, p ApplicationPatch) (*model.Appli
 		return nil, err
 	}
 	return s.GetApplication(jobID)
+}
+
+// ListNextQueue returns open candidate jobs ordered by explicit queue_rank ASC first,
+// then remaining shortlisted jobs by score DESC. By default it excludes companies that
+// already have an active application (applied, interviewing, or offer).
+func (s *Store) ListNextQueue(limit int, includeActiveCompanyDups bool) ([]model.JobRow, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	dupFilter := ""
+	if !includeActiveCompanyDups {
+		dupFilter = ` AND company_norm NOT IN (
+			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')
+		)`
+	}
+	query := fmt.Sprintf(
+		`SELECT %s FROM jobs
+		 WHERE (status = 'shortlisted' OR (queue_rank IS NOT NULL AND status = 'new'))%s
+		 ORDER BY (queue_rank IS NULL) ASC, queue_rank ASC, (score IS NULL) ASC, score DESC, first_seen DESC, id DESC
+		 LIMIT ?`,
+		jobSelectColumns, dupFilter,
+	)
+	rows, err := s.DB.Query(query, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.JobRow{}
+	for rows.Next() {
+		j, err := ScanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// SetQueue replaces the explicit queue order with the given job IDs (1..N),
+// promoting any 'new' job in the list to 'shortlisted'.
+func (s *Store) SetQueue(ids []int64) (int, error) {
+	now := NowISO()
+	count := 0
+	err := s.WithTx(func(tx *sql.Tx) error {
+		if _, err := tx.Exec("UPDATE jobs SET queue_rank = NULL WHERE queue_rank IS NOT NULL"); err != nil {
+			return err
+		}
+		seen := make(map[int64]bool, len(ids))
+		rank := 1
+		for _, id := range ids {
+			if id <= 0 || seen[id] {
+				continue
+			}
+			seen[id] = true
+			var status string
+			if err := tx.QueryRow("SELECT status FROM jobs WHERE id = ?", id).Scan(&status); errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("%w: #%d", ErrNotFound, id)
+			} else if err != nil {
+				return err
+			}
+			nextStatus := status
+			if model.Status(status) == model.StatusNew {
+				nextStatus = string(model.StatusShortlisted)
+			}
+			if _, err := tx.Exec(
+				"UPDATE jobs SET queue_rank = ?, status = ?, updated_at = ? WHERE id = ?",
+				rank, nextStatus, now, id,
+			); err != nil {
+				return err
+			}
+			if nextStatus != status {
+				_ = AddEventTx(tx, id, "status", "cli", fmt.Sprintf("%s → %s — added to queue (#%d)", status, nextStatus, rank))
+			}
+			rank++
+			count++
+		}
+		return nil
+	})
+	return count, err
+}
+
+// AddToQueue appends (or prepends when top=true) job IDs to the explicit queue.
+func (s *Store) AddToQueue(ids []int64, top bool) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	rows, err := s.DB.Query("SELECT id FROM jobs WHERE queue_rank IS NOT NULL ORDER BY queue_rank ASC, id ASC")
+	if err != nil {
+		return 0, err
+	}
+	var existing []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		existing = append(existing, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	inNew := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		inNew[id] = true
+	}
+	var filtered []int64
+	for _, id := range existing {
+		if !inNew[id] {
+			filtered = append(filtered, id)
+		}
+	}
+	var combined []int64
+	if top {
+		combined = append(combined, ids...)
+		combined = append(combined, filtered...)
+	} else {
+		combined = append(combined, filtered...)
+		combined = append(combined, ids...)
+	}
+	return s.SetQueue(combined)
+}
+
+// RemoveFromQueue clears queue_rank on the given job IDs (or all queued jobs if ids is empty).
+func (s *Store) RemoveFromQueue(ids []int64) error {
+	return s.WithTx(func(tx *sql.Tx) error {
+		if len(ids) == 0 {
+			_, err := tx.Exec("UPDATE jobs SET queue_rank = NULL WHERE queue_rank IS NOT NULL")
+			return err
+		}
+		for _, id := range ids {
+			if _, err := tx.Exec("UPDATE jobs SET queue_rank = NULL WHERE id = ?", id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) GetStats() (model.PipelineStats, error) {

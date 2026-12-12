@@ -52,6 +52,10 @@ CRM & Web UI
   serve [--host ...] [--port ...]   alias for crm
   sync [--pull] [--push] [--stats] [--json]
                                     sync local Turso replica with remote Turso Cloud
+  next [-n N] [--include-duplicates] [--json]
+                                    show the next job(s) to apply to (queue_rank first, then shortlisted by score, skipping active duplicate companies)
+  queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
+                                    inspect or manage the explicit application queue in the DB
   list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
@@ -152,6 +156,10 @@ func run(args []string) error {
 		cmdErr = cmdRun(ctx, st, paths, rest)
 	case "list":
 		cmdErr = cmdList(st, rest)
+	case "next":
+		cmdErr = cmdNext(st, rest)
+	case "queue":
+		cmdErr = cmdQueue(st, rest)
 	case "show":
 		cmdErr = cmdShow(st, rest)
 	case "add":
@@ -526,6 +534,233 @@ func cmdList(st *store.Store, args []string) error {
 	}
 	printJobs(rows)
 	return nil
+}
+
+func parseIDArgs(args []string) ([]int64, error) {
+	ids := make([]int64, 0, len(args))
+	for _, a := range args {
+		id, err := strconv.ParseInt(a, 10, 64)
+		if err != nil || id <= 0 {
+			return nil, fmt.Errorf("invalid job id %q", a)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func printQueueList(st *store.Store, rows []model.JobRow) {
+	if len(rows) == 0 {
+		fmt.Println("(queue is empty)")
+		return
+	}
+	for _, j := range rows {
+		qTag := "   "
+		if j.QueueRank != nil {
+			qTag = fmt.Sprintf("Q%-2d", *j.QueueRank)
+		}
+		sc := "– "
+		if j.Score != nil {
+			sc = fmt.Sprintf("%2d", *j.Score)
+		}
+		sal := model.FormatSalary(j.SalaryMin, j.SalaryMax, j.SalaryCurrency, j.SalaryPeriod)
+		url := j.PrimaryURL
+		if app, err := st.GetApplication(j.ID); err == nil && app != nil {
+			if app.ApplyURL != nil && *app.ApplyURL != "" {
+				url = *app.ApplyURL
+			}
+			if app.SalaryAsk != nil && *app.SalaryAsk != "" {
+				if sal != "" {
+					sal += " | ask " + *app.SalaryAsk
+				} else {
+					sal = "ask " + *app.SalaryAsk
+				}
+			}
+		}
+		if sal != "" {
+			sal = "  [" + sal + "]"
+		}
+		fmt.Printf("  %s #%d (%s) %s — %s%s\n      %s\n", qTag, j.ID, sc, j.Company, j.Title, sal, url)
+	}
+}
+
+func cmdNext(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("next", flag.ContinueOnError)
+	n := fs.Int("n", 1, "number of upcoming jobs to show")
+	includeDups := fs.Bool("include-duplicates", false, "include companies with an active applied/interviewing/offer job")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	rows, err := st.ListNextQueue(*n, *includeDups)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		if *asJSON {
+			if *n == 1 {
+				fmt.Println("null")
+			} else {
+				fmt.Println("[]")
+			}
+			return nil
+		}
+		fmt.Println("No open shortlisted/queued jobs remaining.")
+		return nil
+	}
+	if *n == 1 {
+		d, err := st.GetJobDetail(rows[0].ID)
+		if err != nil {
+			return err
+		}
+		prior, _, _ := st.GetRelatedCompanyJobs(d.CompanyNorm, d.ID)
+		if *asJSON {
+			printJSON(map[string]any{
+				"job":               d,
+				"priorApplications": prior,
+			})
+			return nil
+		}
+		qLabel := ""
+		if d.QueueRank != nil {
+			qLabel = fmt.Sprintf(" [queue #%d]", *d.QueueRank)
+		}
+		scoreStr := "–"
+		if d.Score != nil {
+			scoreStr = strconv.Itoa(*d.Score)
+		}
+		loc, rem := "", ""
+		if d.Location != nil {
+			loc = *d.Location
+		}
+		if d.Remote != nil {
+			rem = *d.Remote
+		}
+		url := d.PrimaryURL
+		if d.Application != nil && d.Application.ApplyURL != nil && *d.Application.ApplyURL != "" {
+			url = *d.Application.ApplyURL
+		}
+		fmt.Printf("NEXT%s: #%d %s — %s\n", qLabel, d.ID, d.Company, d.Title)
+		fmt.Printf("location: %s (%s)  score: %s  status: %s\n", loc, rem, scoreStr, d.Status)
+		if sal := model.FormatSalary(d.SalaryMin, d.SalaryMax, d.SalaryCurrency, d.SalaryPeriod); sal != "" {
+			fmt.Printf("salary:   %s\n", sal)
+		}
+		fmt.Printf("url:      %s\n", url)
+		if len(prior) > 0 {
+			fmt.Printf("WARNING:  %d prior application(s) at %s:", len(prior), d.Company)
+			for _, p := range prior {
+				fmt.Printf(" #%d(%s)", p.ID, p.Status)
+			}
+			fmt.Println()
+		}
+		if d.Triage != nil && d.Triage.OneLiner != "" {
+			fmt.Printf("triage:   %s\n", d.Triage.OneLiner)
+		}
+		if d.Application != nil {
+			fmt.Println("\n--- Application Record ---")
+			printApplicationRecord(d.Application)
+		}
+		return nil
+	}
+
+	if *asJSON {
+		for i := range rows {
+			rows[i].Description = nil
+		}
+		printJSON(rows)
+		return nil
+	}
+	printQueueList(st, rows)
+	return nil
+}
+
+func cmdQueue(st *store.Store, args []string) error {
+	if len(args) == 0 {
+		return cmdNext(st, []string{"-n", "20"})
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "list":
+		fs := flag.NewFlagSet("queue list", flag.ContinueOnError)
+		n := fs.Int("n", 20, "max jobs to show")
+		includeDups := fs.Bool("include-duplicates", false, "include active duplicate companies")
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		rows, err := st.ListNextQueue(*n, *includeDups)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			for i := range rows {
+				rows[i].Description = nil
+			}
+			printJSON(rows)
+			return nil
+		}
+		printQueueList(st, rows)
+		return nil
+
+	case "set":
+		ids, err := parseIDArgs(rest)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return errors.New("usage: jobhunt queue set <id1> [id2 ...]")
+		}
+		n, err := st.SetQueue(ids)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("queue set to %d job(s)\n", n)
+		return nil
+
+	case "add":
+		fs := flag.NewFlagSet("queue add", flag.ContinueOnError)
+		top := fs.Bool("top", false, "prepend to the front of the queue")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		ids, err := parseIDArgs(fs.Args())
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return errors.New("usage: jobhunt queue add [--top] <id1> [id2 ...]")
+		}
+		n, err := st.AddToQueue(ids, *top)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("queue now has %d prioritized job(s)\n", n)
+		return nil
+
+	case "remove", "rm":
+		ids, err := parseIDArgs(rest)
+		if err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return errors.New("usage: jobhunt queue remove <id1> [id2 ...]")
+		}
+		if err := st.RemoveFromQueue(ids); err != nil {
+			return err
+		}
+		fmt.Printf("removed %d job(s) from explicit queue\n", len(ids))
+		return nil
+
+	case "clear":
+		if err := st.RemoveFromQueue(nil); err != nil {
+			return err
+		}
+		fmt.Println("cleared explicit queue")
+		return nil
+
+	default:
+		return fmt.Errorf("unknown queue subcommand %q (use list, set, add, remove, or clear)", sub)
+	}
 }
 
 func cmdShow(st *store.Store, args []string) error {

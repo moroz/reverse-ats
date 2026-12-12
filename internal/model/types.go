@@ -211,6 +211,7 @@ type JobRow struct {
 	TriagedAt      *string  `json:"triaged_at"`
 	TriageModel    *string  `json:"triage_model"`
 	AppliedAt      *string  `json:"applied_at"`
+	QueueRank      *int     `json:"queue_rank,omitempty"`
 	UpdatedAt      string   `json:"updated_at"`
 }
 

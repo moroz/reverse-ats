@@ -243,6 +243,7 @@ func (s *Server) registerRoutes() {
 	api := s.echo.Group("/api", noStoreMiddleware)
 	api.GET("/meta", s.handleMeta)
 	api.GET("/stats", s.handleStats)
+	api.GET("/next", s.handleNextQueue)
 	api.GET("/jobs", s.handleListJobs)
 	api.POST("/jobs", s.handleCreateJob)
 	api.POST("/jobs/bulk-status", s.handleBulkStatus)
@@ -585,6 +586,23 @@ func (s *Server) handleMeta(c *echo.Context) error {
 		"syncCapable":  s.store.SyncCapable(),
 		"version":      s.opts.Version,
 	})
+}
+
+func (s *Server) handleNextQueue(c *echo.Context) error {
+	limit, _ := strconv.Atoi(c.QueryParam("limit"))
+	if limit <= 0 {
+		limit = 20
+	}
+	includeDups := c.QueryParam("includeDuplicates") == "1" || c.QueryParam("includeDuplicates") == "true"
+	rows, err := s.store.ListNextQueue(limit, includeDups)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	views, err := s.toListViews(rows)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	return c.JSON(http.StatusOK, map[string]any{"items": views, "total": len(views)})
 }
 
 func (s *Server) handleSync(c *echo.Context) error {

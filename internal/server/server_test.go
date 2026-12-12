@@ -122,6 +122,27 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 		t.Fatalf("POST /api/ingest status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
+	// 5b. Queue ordering & GET /api/next excludes companies with active applications.
+	if _, err := st.SetQueue([]int64{3}); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/next", nil)
+	req.Host = "127.0.0.1:4321"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/next status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var nextResp struct {
+		Items []JobListView `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &nextResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(nextResp.Items) != 1 || nextResp.Items[0].ID != 3 {
+		t.Fatalf("expected only Acme (#3) in /api/next after ClickHouse applied, got %+v", nextResp.Items)
+	}
+
 	// 6. SPA fallback returns index.html for client routes like /jobs/1 and /pipeline.
 	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/pipeline", nil)
 	req.Host = "127.0.0.1:4321"
