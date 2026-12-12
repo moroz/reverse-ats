@@ -270,7 +270,7 @@ func ResolveArchiveMailboxes(boxes []JmapMailbox, archiveName string) (inboxID s
 	return inboxID, archiveID
 }
 
-// ArchiveEmails moves the specified email IDs out of inboxID and into archiveID without changing flags.
+// ArchiveEmails marks the specified email IDs as read ($seen) and moves them out of inboxID into archiveID.
 func (c *JmapClient) ArchiveEmails(ctx context.Context, ids []string, inboxID, archiveID string) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -286,6 +286,7 @@ func (c *JmapClient) ArchiveEmails(ctx context.Context, ids []string, inboxID, a
 			updates[id] = map[string]any{
 				"mailboxIds/" + inboxID:   nil,
 				"mailboxIds/" + archiveID: true,
+				"keywords/$seen":          true,
 			}
 		}
 		res, err := c.call(ctx, "Email/set", map[string]any{

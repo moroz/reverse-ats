@@ -97,6 +97,8 @@ func startFakeImap(t *testing.T, messages []string) (port int, getLog func() []s
 						_, _ = fmt.Fprintf(c, "* %d EXISTS\r\n%s OK [READ-WRITE] done\r\n", len(messages), tag)
 					case strings.HasPrefix(upper, "UID MOVE"):
 						_, _ = fmt.Fprintf(c, "%s OK moved\r\n", tag)
+					case strings.HasPrefix(upper, "UID STORE"):
+						_, _ = fmt.Fprintf(c, "%s OK stored\r\n", tag)
 					case strings.HasPrefix(upper, "UID SEARCH"):
 						var ids []string
 						for i := range messages {
@@ -664,7 +666,7 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 		t.Fatalf("dry run should archive 0, got %d", dryRes.Archived)
 	}
 	for _, l := range getLog() {
-		if strings.Contains(strings.ToUpper(l), "UID MOVE") || strings.Contains(strings.ToUpper(l), "SELECT ") {
+		if strings.Contains(strings.ToUpper(l), "UID MOVE") || strings.Contains(strings.ToUpper(l), "UID STORE") || strings.Contains(strings.ToUpper(l), "SELECT ") {
 			t.Fatalf("dry run issued write IMAP command: %s", l)
 		}
 	}
@@ -680,11 +682,18 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	if res.Archived != 2 {
 		t.Fatalf("expected 2 archived emails, got %d (%+v)", res.Archived, res.Matches)
 	}
-	var moveLines []string
+	var moveLines, storeLines []string
 	for _, l := range getLog() {
-		if strings.Contains(strings.ToUpper(l), "UID MOVE") {
+		up := strings.ToUpper(l)
+		if strings.Contains(up, "UID MOVE") {
 			moveLines = append(moveLines, l)
 		}
+		if strings.Contains(up, "UID STORE") {
+			storeLines = append(storeLines, l)
+		}
+	}
+	if len(storeLines) != 1 || !strings.Contains(storeLines[0], `UID STORE 1,2 +FLAGS.SILENT (\Seen)`) {
+		t.Fatalf("expected single UID STORE \\Seen for UIDs 1,2 only, got %v", storeLines)
 	}
 	if len(moveLines) != 1 || !strings.Contains(moveLines[0], `UID MOVE 1,2 "Archive"`) {
 		t.Fatalf("expected single UID MOVE for UIDs 1,2 only, got %v", moveLines)
@@ -835,8 +844,12 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	}
 	upd, _ := setCalls[0]["update"].(map[string]any)
 	var archivedIDs []string
-	for k := range upd {
+	for k, v := range upd {
 		archivedIDs = append(archivedIDs, k)
+		patch, _ := v.(map[string]any)
+		if seen, _ := patch["keywords/$seen"].(bool); !seen {
+			t.Fatalf("expected keywords/$seen=true for archived JMAP email %s, got %+v", k, patch)
+		}
 	}
 	sort.Strings(archivedIDs)
 	if !reflect.DeepEqual(archivedIDs, []string{"M1", "M3"}) {

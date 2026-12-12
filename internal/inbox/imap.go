@@ -210,7 +210,7 @@ func (c *ImapClient) hasCapability(capName string) bool {
 	return false
 }
 
-// ArchiveUIDs moves the given UIDs from the currently selected mailbox to archiveMailbox.
+// ArchiveUIDs marks the given UIDs as read (\Seen) and moves them from the currently selected mailbox to archiveMailbox.
 func (c *ImapClient) ArchiveUIDs(uids []int, archiveMailbox string) error {
 	if len(uids) == 0 {
 		return nil
@@ -229,6 +229,9 @@ func (c *ImapClient) ArchiveUIDs(uids []int, archiveMailbox string) error {
 			sIDs[k] = strconv.Itoa(id)
 		}
 		seqSet := strings.Join(sIDs, ",")
+		if _, err := c.cmd(fmt.Sprintf(`UID STORE %s +FLAGS.SILENT (\Seen)`, seqSet)); err != nil {
+			return err
+		}
 		if useMove {
 			if _, err := c.cmd(fmt.Sprintf("UID MOVE %s %s", seqSet, qDst)); err != nil {
 				return err
