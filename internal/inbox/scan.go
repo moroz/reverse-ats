@@ -158,17 +158,24 @@ func llmVerify(ctx context.Context, cfg config.LLMConfig, company, subject, body
 	if err != nil {
 		return nil, err
 	}
-	s := strings.IndexByte(out, '{')
-	e := strings.LastIndexByte(out, '}')
-	if s < 0 || e <= s {
-		return nil, nil
-	}
+	// Extract the JSON verdict object even if a forked CLI harness printed warning banners first.
 	var parsed struct {
 		Label    string `json:"label"`
 		Evidence string `json:"evidence"`
 	}
-	if err := json.Unmarshal([]byte(out[s:e+1]), &parsed); err != nil {
-		return nil, err
+	e := strings.LastIndexByte(out, '}')
+	if e < 0 {
+		return nil, nil
+	}
+	decoded := false
+	for idx := strings.LastIndexByte(out[:e], '{'); idx >= 0; idx = strings.LastIndexByte(out[:idx], '{') {
+		if err := json.Unmarshal([]byte(out[idx:e+1]), &parsed); err == nil && parsed.Label != "" {
+			decoded = true
+			break
+		}
+	}
+	if !decoded {
+		return nil, nil
 	}
 	switch Label(parsed.Label) {
 	case LabelRejected, LabelNextStep, LabelReceived, LabelUnknown:

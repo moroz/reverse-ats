@@ -20,7 +20,12 @@ maxDescriptionChars = 7000
 
 # Any CLI that reads a prompt on stdin and prints the answer:
 # provider = "command"
-# command = ["ollama", "run", "qwen3:14b"] # or ["claude", "-p"]
+# command = ["ollama", "run", "qwen3:14b"]
 
-# Let an external coding agent score batches via files:
+# Fork directly to your installed coding agent harness (no API key needed):
+# provider = "harness"   # or directly: "claude", "agy", or "codex"
+# harness = "auto"       # auto | claude | agy | codex
+# concurrency = 2
+
+# File-based batch scoring for an interactive agent session (`triage export` / `import`):
 # provider = "agent"

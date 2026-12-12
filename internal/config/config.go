@@ -113,7 +113,8 @@ func (p Profile) EffectiveCVPrefix() string {
 }
 
 type LLMConfig struct {
-	Provider            string   `toml:"provider"` // anthropic | openai | command | agent
+	Provider            string   `toml:"provider"` // harness | claude | agy | codex | anthropic | openai | command | agent
+	Harness             string   `toml:"harness"`  // auto | claude | agy | codex (used when provider = "harness")
 	Model               string   `toml:"model"`
 	BaseURL             string   `toml:"baseUrl"`
 	APIKeyEnv           string   `toml:"apiKeyEnv"`

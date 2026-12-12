@@ -101,7 +101,7 @@ func DefaultOptions(dir string) Options {
 		AcceptRemote:           true,
 		MinSalary:              80000,
 		Currency:               "EUR",
-		LLMProvider:            "agent",
+		LLMProvider:            "harness",
 		StorageMode:            "sqlite",
 		Harnesses:              []Harness{HarnessAgy, HarnessClaude},
 		InitGit:                true,
@@ -432,11 +432,25 @@ func renderProfileTOML(opts Options) []byte {
 func renderLLMTOML(opts Options) []byte {
 	provider := strings.ToLower(strings.TrimSpace(opts.LLMProvider))
 	if provider == "" {
-		provider = "agent"
+		provider = "harness"
 	}
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "# Which model scores postings (`jobhunt triage`). API keys always live in ~/.config/jobhunt/secrets.env.\n\n")
+	fmt.Fprintf(&buf, "# Which model scores postings (`jobhunt triage`) and verifies non-confirmation alias emails (`jobhunt inbox`).\n")
+	fmt.Fprintf(&buf, "# API keys (if used) always live in ~/.config/jobhunt/secrets.env.\n\n")
 	switch provider {
+	case "harness", "claude", "agy", "codex":
+		if provider == "harness" && len(opts.Harnesses) == 1 {
+			fmt.Fprintf(&buf, "# Forks directly to your chosen coding harness (no extra API key needed).\n")
+			fmt.Fprintf(&buf, "provider = %s\n", tomlQuote(string(opts.Harnesses[0])))
+		} else if provider == "harness" {
+			fmt.Fprintf(&buf, "# Forks directly to an installed coding harness on PATH (claude, agy, or codex) with no API key needed.\n")
+			fmt.Fprintf(&buf, "provider = \"harness\"\n")
+			fmt.Fprintf(&buf, "harness = \"auto\" # auto | claude | agy | codex\n")
+		} else {
+			fmt.Fprintf(&buf, "provider = %s\n", tomlQuote(provider))
+		}
+		fmt.Fprintf(&buf, "concurrency = 2\n")
+		fmt.Fprintf(&buf, "maxDescriptionChars = 7000\n")
 	case "anthropic":
 		fmt.Fprintf(&buf, "provider = \"anthropic\"\n")
 		fmt.Fprintf(&buf, "model = \"claude-sonnet-4-5\"\n")
@@ -457,7 +471,7 @@ func renderLLMTOML(opts Options) []byte {
 		fmt.Fprintf(&buf, "concurrency = 1\n")
 		fmt.Fprintf(&buf, "maxDescriptionChars = 7000\n")
 	default:
-		fmt.Fprintf(&buf, "# Agent mode: your coding agent (agy / claude / codex) scores exported batches with zero extra API key.\n")
+		fmt.Fprintf(&buf, "# Agent batch mode: export/import files manually inside an interactive agent session.\n")
 		fmt.Fprintf(&buf, "provider = \"agent\"\n")
 		fmt.Fprintf(&buf, "maxDescriptionChars = 7000\n")
 	}
@@ -479,9 +493,9 @@ func renderInboxTOML(opts Options) []byte {
 	fmt.Fprintf(&buf, "autoInterviewing = false\n")
 	fmt.Fprintf(&buf, "archiveHandled = true\n")
 	fmt.Fprintf(&buf, "archiveMailbox = \"Archive\"\n")
-	triageMode := "agent"
-	if p := strings.ToLower(strings.TrimSpace(opts.LLMProvider)); p == "anthropic" || p == "openai" || p == "command" {
-		triageMode = "llm"
+	triageMode := "llm"
+	if strings.EqualFold(strings.TrimSpace(opts.LLMProvider), "agent") {
+		triageMode = "agent"
 	}
 	fmt.Fprintf(&buf, "triageMode = %s # regex | llm | agent (simple confirmations auto-handled; all other alias mail verified)\n", tomlQuote(triageMode))
 	fmt.Fprintf(&buf, "# storeEmails = true  # encrypts matched emails at rest when JOBHUNT_SECRET_KEY_BASE is set\n")

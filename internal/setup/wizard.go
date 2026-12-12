@@ -198,9 +198,9 @@ func NewWizardModel(defaultDir string) WizardModel {
 		stackFields: []wizardField{
 			{
 				label:       "Triage LLM mode",
-				hint:        "`agent` uses your coding harness (no extra API key). Left/Right or Space to cycle.",
+				hint:        "`harness` forks straight to claude/agy/codex (no API key). Left/Right or Space to cycle.",
 				kind:        fieldSelect,
-				options:     []string{"agent", "anthropic", "openai", "command"},
+				options:     []string{"harness", "agent", "anthropic", "openai", "command"},
 				optionIndex: 0,
 			},
 			{

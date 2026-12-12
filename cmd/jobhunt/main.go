@@ -272,7 +272,7 @@ func cmdInit(args ...string) error {
 	dirFlag := fs.String("dir", "", "target workspace directory (default: JOBHUNT_HOME or current directory)")
 	harnessFlag := fs.String("harness", "", "comma-separated AI harnesses to scaffold: agy,claude,codex")
 	storageFlag := fs.String("storage", "sqlite", "database backend: sqlite | turso")
-	triageFlag := fs.String("triage", "agent", "triage LLM provider: agent | anthropic | openai | command")
+	triageFlag := fs.String("triage", "harness", "triage LLM provider: harness | claude | agy | codex | agent | anthropic | openai | command")
 	noGit := fs.Bool("no-git", false, "skip git init")
 	noMise := fs.Bool("no-mise", false, "skip mise.toml")
 	nonInteractive := fs.Bool("non-interactive", false, "skip the interactive TUI wizard")
@@ -291,7 +291,7 @@ func cmdInit(args ...string) error {
 		targetDir = paths.Home
 	}
 
-	hasScriptedFlags := *yesFlag || *nonInteractive || *harnessFlag != "" || *dirFlag != "" || fs.NArg() > 0 || *noGit || *noMise || *storageFlag != "sqlite" || *triageFlag != "agent"
+	hasScriptedFlags := *yesFlag || *nonInteractive || *harnessFlag != "" || *dirFlag != "" || fs.NArg() > 0 || *noGit || *noMise || *storageFlag != "sqlite" || *triageFlag != "harness"
 	useWizard := (*wizardFlag || (!hasScriptedFlags && isInteractiveTTY())) && !*nonInteractive && !*yesFlag
 
 	var opts setup.Options

@@ -8,12 +8,97 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 
 	"github.com/moroz/reverse-ats/internal/config"
 )
+
+// ResolveHarness picks a concrete harness binary ("claude", "agy", or "codex")
+// from provider/harness config. When harness is empty or "auto", it selects the
+// first available CLI on PATH in order: claude, agy, codex.
+func ResolveHarness(provider, harness string) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	h := strings.ToLower(strings.TrimSpace(harness))
+	target := p
+	if p == "harness" {
+		target = h
+	}
+	if target == "" || target == "auto" {
+		for _, candidate := range []string{"claude", "agy", "codex"} {
+			if _, err := exec.LookPath(candidate); err == nil {
+				return candidate, nil
+			}
+		}
+		return "", errors.New("no coding harness found on PATH (install claude, agy, or codex, or configure an API provider in config/llm.toml)")
+	}
+	switch target {
+	case "claude", "agy", "codex":
+		return target, nil
+	default:
+		return "", fmt.Errorf("unknown harness %q (expected auto, claude, agy, or codex)", target)
+	}
+}
+
+// BuildHarnessExec constructs the non-interactive headless argv and stdin payload
+// for forking to a local coding agent harness (claude, agy, or codex).
+func BuildHarnessExec(provider, harness, modelName, prompt string) (bin string, args []string, stdin string, err error) {
+	h, err := ResolveHarness(provider, harness)
+	if err != nil {
+		return "", nil, "", err
+	}
+	modelName = strings.TrimSpace(modelName)
+	switch h {
+	case "claude":
+		args = []string{"-p", "--output-format", "text", "--tools", "", "--no-session-persistence"}
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		return "claude", args, prompt, nil
+	case "agy":
+		args = []string{"--output-format", "text", "--disable-slash-commands", "--sandbox"}
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		args = append(args, "--print", prompt)
+		return "agy", args, "", nil
+	case "codex":
+		args = []string{"exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only"}
+		if modelName != "" {
+			args = append(args, "--model", modelName)
+		}
+		args = append(args, "-")
+		return "codex", args, prompt, nil
+	default:
+		return "", nil, "", fmt.Errorf("unsupported harness %q", h)
+	}
+}
+
+// sanitizedChildEnv strips jobhunt mail/DB/encryption secrets and nested-session
+// guards (CLAUDECODE) before forking a local harness subprocess.
+func sanitizedChildEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		ku := strings.ToUpper(k)
+		if ku == "CLAUDECODE" ||
+			ku == "JOBHUNT_SECRET_KEY_BASE" ||
+			ku == "SECRET_KEY_BASE" ||
+			strings.HasPrefix(ku, "FASTMAIL_") ||
+			strings.HasPrefix(ku, "IMAP_") ||
+			strings.HasPrefix(ku, "JMAP_") ||
+			strings.HasPrefix(ku, "TURSO_") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
 
 // Complete sends a system + user prompt to the configured LLM provider.
 func Complete(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
@@ -144,11 +229,31 @@ func Complete(ctx context.Context, cfg config.LLMConfig, system, user string) (s
 		}
 		return parsed.Choices[0].Message.Content, nil
 
+	case "harness", "claude", "agy", "codex":
+		prompt := system + "\n\n---\n\n" + user
+		bin, args, stdin, err := BuildHarnessExec(cfg.Provider, cfg.Harness, cfg.Model, prompt)
+		if err != nil {
+			return "", err
+		}
+		cmd := exec.CommandContext(ctx, bin, args...)
+		cmd.Env = sanitizedChildEnv(os.Environ())
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("%s failed: %v (%s)", bin, err, trimErr(stderr.Bytes()))
+		}
+		return stdout.String(), nil
+
 	case "command":
 		if len(cfg.Command) == 0 {
 			return "", errors.New(`provider "command" needs "command": ["prog", "arg", ...]`)
 		}
 		cmd := exec.CommandContext(ctx, cfg.Command[0], cfg.Command[1:]...)
+		cmd.Env = sanitizedChildEnv(os.Environ())
 		cmd.Stdin = strings.NewReader(system + "\n\n---\n\n" + user)
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout

@@ -222,3 +222,46 @@ func TestTriageCommandProviderAndAgentRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected import result: %+v", imp)
 	}
 }
+
+func TestBuildHarnessExecAndSanitizedEnv(t *testing.T) {
+	bin, args, stdin, err := BuildHarnessExec("claude", "", "claude-sonnet-4-5", "hello")
+	if err != nil || bin != "claude" || stdin != "hello" {
+		t.Fatalf("claude: bin=%q args=%v stdin=%q err=%v", bin, args, stdin, err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--tools ") || !strings.Contains(joined, "--no-session-persistence") || !strings.Contains(joined, "--model claude-sonnet-4-5") {
+		t.Fatalf("unexpected claude args: %v", args)
+	}
+
+	bin, args, stdin, err = BuildHarnessExec("agy", "", "", "hello-agy")
+	if err != nil || bin != "agy" || stdin != "" {
+		t.Fatalf("agy: bin=%q args=%v stdin=%q err=%v", bin, args, stdin, err)
+	}
+	if len(args) < 2 || args[len(args)-2] != "--print" || args[len(args)-1] != "hello-agy" {
+		t.Fatalf("expected agy prompt via --print arg, got %v", args)
+	}
+
+	bin, args, stdin, err = BuildHarnessExec("codex", "", "o3", "hello-codex")
+	if err != nil || bin != "codex" || stdin != "hello-codex" || args[len(args)-1] != "-" {
+		t.Fatalf("codex: bin=%q args=%v stdin=%q err=%v", bin, args, stdin, err)
+	}
+
+	env := sanitizedChildEnv([]string{
+		"PATH=/usr/bin",
+		"CLAUDECODE=1",
+		"FASTMAIL_API_TOKEN=secret",
+		"IMAP_PASSWORD=secret",
+		"TURSO_AUTH_TOKEN=secret",
+		"JOBHUNT_SECRET_KEY_BASE=secret",
+		"HOME=/home/user",
+	})
+	envStr := strings.Join(env, "\n")
+	for _, forbidden := range []string{"CLAUDECODE", "FASTMAIL_", "IMAP_", "TURSO_", "JOBHUNT_SECRET_KEY_BASE"} {
+		if strings.Contains(envStr, forbidden) {
+			t.Fatalf("sanitizedChildEnv leaked %s: %v", forbidden, env)
+		}
+	}
+	if !strings.Contains(envStr, "PATH=/usr/bin") || !strings.Contains(envStr, "HOME=/home/user") {
+		t.Fatalf("sanitizedChildEnv dropped normal env vars: %v", env)
+	}
+}
