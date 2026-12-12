@@ -154,6 +154,28 @@ func FindTab(key string) (TabDef, bool) {
 	return TabDef{}, false
 }
 
+// SourceCareersURL is the type of a Source whose Board is the URL of a careers page.
+const SourceCareersURL = "careers-page"
+
+// Source is a job board or careers page that `jobhunt scrape` reads.
+type Source struct {
+	ID            int64   `json:"id,omitempty"`
+	Type          string  `json:"type"`
+	Board         string  `json:"board"` // the company's name on its ATS, or a careers page URL
+	Company       string  `json:"company,omitempty"`
+	EU            bool    `json:"eu,omitempty"`          // Lever's EU instance
+	FollowLinks   string  `json:"followLinks,omitempty"` // careers pages: regexp for links to read too
+	MaxLinks      int     `json:"maxLinks,omitempty"`
+	CompanyDomain string  `json:"companyDomain,omitempty"`
+	Enabled       bool    `json:"enabled"`
+	LastScrapedAt *string `json:"lastScrapedAt,omitempty"`
+	LastCount     *int    `json:"lastCount,omitempty"`
+	LastError     *string `json:"lastError,omitempty"`
+}
+
+// Key identifies a source. Boards are matched without regard to case.
+func (s Source) Key() string { return s.Type + "/" + strings.ToLower(s.Board) }
+
 // RawJob is the JSONL ingestion contract honored by all external collectors.
 type RawJob struct {
 	Source         string   `json:"source"`

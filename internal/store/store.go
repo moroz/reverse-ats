@@ -118,6 +118,23 @@ CREATE TABLE IF NOT EXISTS applications (
   notes TEXT,
   updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sources (
+  id INTEGER PRIMARY KEY,
+  type TEXT NOT NULL,
+  board TEXT NOT NULL,
+  company TEXT NOT NULL DEFAULT '',
+  eu INTEGER NOT NULL DEFAULT 0,
+  follow_links TEXT NOT NULL DEFAULT '',
+  max_links INTEGER NOT NULL DEFAULT 0,
+  company_domain TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  last_scraped_at TEXT,
+  last_count INTEGER,
+  last_error TEXT,
+  UNIQUE(type, board)
+);
 `
 
 type Backend string

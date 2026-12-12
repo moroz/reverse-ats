@@ -2,18 +2,19 @@
 
 A single-binary, local-first **reverse ATS** written in Go with an embedded React web UI.
 
-`jobhunt` manages your job offers — it **does not** scrape job boards or auto-apply. Feed postings in via the open JSONL contract (`schemas/job.schema.json`), HTTP API, or manual entry; `jobhunt` **deduplicates**, **prefilters** with deterministic rules, **triages** with your chosen LLM (or coding agent), gives you a fast **reverse-ATS CRM & Kanban web UI** for the 10–20 roles you actually apply to, and runs a **privacy-gated inbox scan** (Fastmail/JMAP or IMAP) to pick up rejections and interview invites—and optionally archive handled confirmations and rejections out of INBOX.
+`jobhunt` manages your job offers — it **does not** auto-apply. It collects postings from the job boards you list, or you feed them in via the open JSONL contract (`schemas/job.schema.json`), HTTP API, or manual entry; `jobhunt` **deduplicates**, **prefilters** with deterministic rules, **triages** with your chosen LLM (or coding agent), gives you a fast **reverse-ATS CRM & Kanban web UI** for the 10–20 roles you actually apply to, and runs a **privacy-gated inbox scan** (Fastmail/JMAP or IMAP) to pick up rejections and interview invites—and optionally archive handled confirmations and rejections out of INBOX.
 
 ## Highlights
 
 - **Single self-contained binary** for Linux, macOS, and Windows (`CGO_ENABLED=0`, pure-Go SQLite via `modernc.org/sqlite`, embedded React/Vite SPA via `//go:embed`).
 - **Local SQLite or remote Turso/libSQL** — works out of the box with a local WAL SQLite file (`data/jobhunt.db`), or syncs to Turso via a zero-CGO pure-Go Hrana v2 HTTP driver (`TURSO_DATABASE_URL` + `TURSO_AUTH_TOKEN`).
+- **Job board scraping** — reads the public APIs of Greenhouse, Lever, Ashby, Recruitee, SmartRecruiters, and Workable, plus careers pages with schema.org job data.
 - **Bring-your-own-ingestion** — drop `.jsonl` files into `data/raw/`, pipe JSONL into `jobhunt ingest -`, POST to `/api/ingest`, or add jobs manually in the UI/CLI.
 - **Anti-spam by design** — deterministic prefiltering before LLM scoring, manual applications only, and company history surfacing ("Reapply ×N" & prior outcomes at the same employer).
 - **Privacy-gated inbox scan** — 3-stage JMAP/IMAP scanner that only fetches `From` (plus optional per-company recipient alias headers) across your mailbox, fetches subjects/bodies *only* for applied employers, classifies locally with EN/NL regexes, archives high-confidence confirmations and rejections out of INBOX (while keeping interview invites in INBOX), and verifies zero canary leaks at the protocol level.
 
 ```
-  your collectors / JSONL / stdin / manual add
+  jobhunt scrape / your collectors / JSONL / stdin / manual add
                        │
                        ▼
            jobhunt ingest (dedup) ──► SQLite / Turso
@@ -39,7 +40,11 @@ $EDITOR config/profile.toml
 $EDITOR config/llm.toml
 $EDITOR ~/.config/jobhunt/secrets.env   # chmod 600, outside your workspace
 
-# 3. Feed offers in (JSONL files in data/raw/, explicit paths, or stdin)
+# 3. Collect postings from companies you like
+jobhunt detect-ats https://example.com/careers --add
+jobhunt scrape
+
+#    …or feed offers in (JSONL files in data/raw/, explicit paths, or stdin)
 jobhunt ingest                          # reads data/raw/*.jsonl
 cat offers.jsonl | jobhunt ingest -     # or stream from stdin
 jobhunt ingest examples/sample-jobs.jsonl  # try with bundled sample postings
@@ -58,6 +63,11 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 ### Pipeline
 - `jobhunt init` — creates `config/*.toml`, `prompts/triage.md`, `schemas/job.schema.json`, `data/raw/`, `~/.config/jobhunt/secrets.env` (`0600`), and initializes the database.
 - `jobhunt run [--limit N] [--no-mark]` — runs `ingest → prefilter → triage → shortlist`.
+- `jobhunt scrape [--source S] [--no-ingest]` — collects postings into `data/raw/*.jsonl` and ingests them. `S` is `all` (default), `ats`, `careers`, or one source type such as `greenhouse`. One failing source does not stop the others.
+- `jobhunt sources [list] [--json]` — the job boards and careers pages that `scrape` reads, kept in the tracker database, with each one's last result.
+  - `sources add <type> <board | url> [--company C] [--eu] [--follow-links RE] [--max-links N] [--domain D]`. Types: `ashby`, `careers-page`, `greenhouse`, `lever`, `recruitee`, `smartrecruiters`, `workable`.
+  - `sources enable | disable | remove <id>...`, and `sources import <file.jsonl | ->` with one object per line, such as `{"type": "ashby", "board": "acme", "company": "Acme"}`.
+- `jobhunt detect-ats <careers-url> [--add] [--company C]` — finds which job board a company uses.
 - `jobhunt ingest [file.jsonl | - ...]` — validates, normalizes, and deduplicates JSONL postings (moving files from `data/raw/` to `data/raw/ingested/`).
 - `jobhunt dedup` — re-runs fuzzy duplicate merging across the full database.
 - `jobhunt prefilter [--all]` — applies deterministic hard rules from `config/profile.toml`.
