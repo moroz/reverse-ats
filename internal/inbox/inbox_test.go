@@ -1115,3 +1115,222 @@ func TestAgentReviewExportStrictlyAliasOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestRetroactiveArchiveAfterNoArchiveScan(t *testing.T) {
+	var mu sync.Mutex
+	mailboxes := map[string]map[string]bool{
+		"M1": {"mb-inbox": true}, // received (job stays applied)
+		"M2": {"mb-inbox": true}, // interview invite (must never be archived)
+		"M3": {"mb-inbox": true}, // rejection (job transitions to rejected on run 1!)
+		"M4": {"mb-inbox": true}, // personal canary (must never be touched)
+	}
+	var bodyFetches []string
+	var setCalls []map[string]any
+
+	var jmapSrv *httptest.Server
+	jmapSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/jmap/session" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apiUrl":          jmapSrv.URL + "/jmap/api",
+				"primaryAccounts": map[string]string{"urn:ietf:params:jmap:mail": "acc1"},
+			})
+			return
+		}
+		var req struct {
+			MethodCalls [][]json.RawMessage `json:"methodCalls"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		var responses []any
+		for _, mc := range req.MethodCalls {
+			var method, callID string
+			var args map[string]any
+			_ = json.Unmarshal(mc[0], &method)
+			_ = json.Unmarshal(mc[1], &args)
+			_ = json.Unmarshal(mc[2], &callID)
+			switch method {
+			case "Mailbox/get":
+				responses = append(responses, []any{"Mailbox/get", map[string]any{
+					"list": []map[string]any{
+						{"id": "mb-inbox", "name": "Inbox", "role": "inbox"},
+						{"id": "mb-archive", "name": "Archive", "role": "archive"},
+					},
+				}, callID})
+			case "Email/query":
+				responses = append(responses, []any{"Email/query", map[string]any{"ids": []string{"M1", "M2", "M3", "M4"}}, callID})
+			case "Email/get":
+				propsAny, _ := args["properties"].([]any)
+				props := map[string]bool{}
+				for _, p := range propsAny {
+					if ps, ok := p.(string); ok {
+						props[ps] = true
+					}
+				}
+				idsAny, _ := args["ids"].([]any)
+				mu.Lock()
+				if props["bodyValues"] {
+					for _, idAny := range idsAny {
+						if id, ok := idAny.(string); ok {
+							bodyFetches = append(bodyFetches, id)
+						}
+					}
+				}
+				all := map[string]map[string]any{
+					"M1": {
+						"id": "M1", "from": []map[string]string{{"name": "Acme", "email": "careers@acme.com"}},
+						"subject": "Received", "receivedAt": "2026-12-08T10:00:00Z", "messageId": []string{"r1@acme.com"},
+						"mailboxIds": mailboxes["M1"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "Thank you for applying. We have received your application."}},
+					},
+					"M2": {
+						"id": "M2", "from": []map[string]string{{"name": "Initech", "email": "jobs@initech.com"}},
+						"subject": "Interview", "receivedAt": "2026-12-08T11:00:00Z", "messageId": []string{"r2@initech.com"},
+						"mailboxIds": mailboxes["M2"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We would love to schedule an interview next week."}},
+					},
+					"M3": {
+						"id": "M3", "from": []map[string]string{{"name": "Globex", "email": "careers@globex.com"}},
+						"subject": "Update", "receivedAt": "2026-12-08T12:00:00Z", "messageId": []string{"r3@globex.com"},
+						"mailboxIds": mailboxes["M3"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "We regret to inform you that we will not be moving forward."}},
+					},
+					"M4": {
+						"id": "M4", "from": []map[string]string{{"name": "MyBank", "email": "alerts@bank.example"}},
+						"subject": "CANARY-STATEMENT", "receivedAt": "2026-12-08T13:00:00Z", "messageId": []string{"r4@bank.example"},
+						"mailboxIds": mailboxes["M4"],
+						"textBody": []map[string]string{{"partId": "p1"}}, "bodyValues": map[string]any{"p1": map[string]string{"value": "CANARY-SECRET-BALANCE"}},
+					},
+				}
+				var list []map[string]any
+				for _, idAny := range idsAny {
+					id, _ := idAny.(string)
+					if src, ok := all[id]; ok {
+						item := map[string]any{"id": id}
+						for k := range props {
+							if v, exists := src[k]; exists {
+								item[k] = v
+							}
+						}
+						list = append(list, item)
+					}
+				}
+				mu.Unlock()
+				responses = append(responses, []any{"Email/get", map[string]any{"list": list}, callID})
+			case "Email/set":
+				mu.Lock()
+				setCalls = append(setCalls, args)
+				upd, _ := args["update"].(map[string]any)
+				updated := map[string]any{}
+				for id := range upd {
+					updated[id] = nil
+					mailboxes[id] = map[string]bool{"mb-archive": true}
+				}
+				mu.Unlock()
+				responses = append(responses, []any{"Email/set", map[string]any{"updated": updated}, callID})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"methodResponses": responses})
+	}))
+	defer jmapSrv.Close()
+
+	setCleanInboxEnv(t, map[string]string{
+		"FASTMAIL_API_TOKEN": "rw-token",
+		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+	})
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "manual", URL: "https://acme.com/jobs/1", Title: "Senior Engineer", Company: "Acme"},
+		{Source: "manual", URL: "https://globex.com/jobs/2", Title: "Staff Engineer", Company: "Globex"},
+		{Source: "manual", URL: "https://initech.com/jobs/3", Title: "Backend Engineer", Company: "Initech"},
+	})
+	for _, id := range []int64{1, 2, 3} {
+		_ = st.SetStatus(id, model.StatusApplied, "cli", "")
+	}
+
+	// Run 1: --no-archive ingests M1 (received), M2 (next_step), M3 (rejected -> sets Globex job to rejected).
+	r1, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{
+			Mailboxes:      []string{"INBOX", "Archive"},
+			ArchiveHandled: false,
+			ArchiveMailbox: "Archive",
+		},
+		SinceDays: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1.Related != 3 || r1.Archived != 0 {
+		t.Fatalf("run 1: expected related=3 archived=0, got %+v", r1)
+	}
+	// Confirm Globex (#2) already transitioned to rejected.
+	globex, _ := st.GetJobDetail(2)
+	if globex == nil || globex.Status != model.StatusRejected {
+		t.Fatalf("expected Globex job to be rejected after run 1, got %+v", globex)
+	}
+
+	// Reset counters before Run 2.
+	mu.Lock()
+	bodyFetches = nil
+	setCalls = nil
+	mu.Unlock()
+
+	// Run 2: --archive should retroactively archive BOTH M1 (applied job) and M3 (now-rejected job)
+	// without re-fetching bodies or touching M2 (interview) or M4 (canary).
+	r2, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{
+			Mailboxes:      []string{"INBOX", "Archive"},
+			ArchiveHandled: true,
+			ArchiveMailbox: "Archive",
+		},
+		SinceDays: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r2.Archived != 2 {
+		t.Fatalf("run 2: expected 2 retroactively archived emails (M1, M3), got %d", r2.Archived)
+	}
+	if len(bodyFetches) != 0 {
+		t.Fatalf("run 2: expected 0 Stage-3 body fetches for retroactive archive, got %v", bodyFetches)
+	}
+	if len(setCalls) != 1 {
+		t.Fatalf("run 2: expected 1 Email/set call, got %d", len(setCalls))
+	}
+	upd, _ := setCalls[0]["update"].(map[string]any)
+	var gotIDs []string
+	for k := range upd {
+		gotIDs = append(gotIDs, k)
+	}
+	sort.Strings(gotIDs)
+	if !reflect.DeepEqual(gotIDs, []string{"M1", "M3"}) {
+		t.Fatalf("run 2: expected M1 and M3 archived, got %v", gotIDs)
+	}
+
+	// Verify DB marks both as archived=1.
+	var unarchived int
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM inbox_items WHERE label IN ('received', 'rejected') AND archived = 0`).Scan(&unarchived); err != nil {
+		t.Fatal(err)
+	}
+	if unarchived != 0 {
+		t.Fatalf("expected 0 unarchived received/rejected rows after run 2, got %d", unarchived)
+	}
+
+	// Run 3: idempotent — nothing left to archive.
+	r3, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{
+			Mailboxes:      []string{"INBOX", "Archive"},
+			ArchiveHandled: true,
+			ArchiveMailbox: "Archive",
+		},
+		SinceDays: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r3.Archived != 0 {
+		t.Fatalf("run 3: expected 0 archived on idempotent rerun, got %d", r3.Archived)
+	}
+}
