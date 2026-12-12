@@ -139,8 +139,10 @@ type Store struct {
 }
 
 type OpenOptions struct {
-	LocalPath   string
-	DefaultPath string
+	LocalPath        string
+	DefaultPath      string
+	ReadOnly         bool
+	RequireLocalSync bool
 }
 
 type tursoFileConfig struct {
@@ -191,6 +193,31 @@ func resolveTursoConfig() (rawURL string, authToken string, ok bool, err error) 
 	return rawURL, authToken, true, nil
 }
 
+func openTursoHTTP(tursoURL, token string, readOnly bool) (*Store, error) {
+	u, err := url.Parse(tursoURL)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		q := u.Query()
+		q.Set("authToken", token)
+		u.RawQuery = q.Encode()
+	}
+	db, err := sql.Open(tursoDriverName, u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open turso: %w", err)
+	}
+	db.SetMaxOpenConns(4)
+	st := &Store{DB: db, Backend: BackendTurso}
+	if !readOnly {
+		if err := st.EnsureSchema(); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("turso schema: %w", err)
+		}
+	}
+	return st, nil
+}
+
 // Open connects to either a local SQLite database or a remote Turso/libSQL database.
 func Open(opts OpenOptions) (*Store, error) {
 	override := opts.LocalPath
@@ -206,28 +233,21 @@ func Open(opts OpenOptions) (*Store, error) {
 		if hasTurso {
 			mode := strings.ToLower(strings.TrimSpace(os.Getenv("JOBHUNT_TURSO_MODE")))
 			if mode != "http" && !strings.HasPrefix(tursoURL, "http://") {
-				return openTursoSync(tursoURL, token, opts.DefaultPath)
-			}
-			u, err := url.Parse(tursoURL)
-			if err != nil {
+				st, err := openTursoSync(tursoURL, token, opts.DefaultPath, opts.ReadOnly)
+				if err == nil {
+					return st, nil
+				}
+				if isTursoFileLockedError(err) {
+					if opts.RequireLocalSync {
+						return nil, fmt.Errorf("local Turso sync replica is locked by another jobhunt process (e.g. jobhunt crm, which syncs automatically): %w", err)
+					}
+					// tursogo takes an exclusive file lock while open; fall back to Turso HTTP
+					// so CLI commands keep working alongside a running `jobhunt crm`.
+					return openTursoHTTP(tursoURL, token, opts.ReadOnly)
+				}
 				return nil, err
 			}
-			if token != "" {
-				q := u.Query()
-				q.Set("authToken", token)
-				u.RawQuery = q.Encode()
-			}
-			db, err := sql.Open(tursoDriverName, u.String())
-			if err != nil {
-				return nil, fmt.Errorf("open turso: %w", err)
-			}
-			db.SetMaxOpenConns(4)
-			st := &Store{DB: db, Backend: BackendTurso}
-			if err := st.EnsureSchema(); err != nil {
-				db.Close()
-				return nil, fmt.Errorf("turso schema: %w", err)
-			}
-			return st, nil
+			return openTursoHTTP(tursoURL, token, opts.ReadOnly)
 		}
 	}
 
@@ -239,6 +259,7 @@ func Open(opts OpenOptions) (*Store, error) {
 		path = ":memory:"
 	}
 	var dsn string
+	readOnlyFile := false
 	if path == ":memory:" {
 		dsn = "file::memory:?cache=shared"
 	} else {
@@ -246,15 +267,32 @@ func Open(opts OpenOptions) (*Store, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return nil, err
+		if opts.ReadOnly {
+			if _, statErr := os.Stat(abs); statErr == nil {
+				readOnlyFile = true
+				u := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=ro&_busy_timeout=5000"}
+				dsn = u.String()
+			}
 		}
-		dsn = abs
+		if !readOnlyFile {
+			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+				return nil, err
+			}
+			dsn = abs
+		}
 	}
 
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	if readOnlyFile {
+		db.SetMaxOpenConns(4)
+		if _, err := db.Exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;"); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("sqlite readonly pragmas: %w", err)
+		}
+		return &Store{DB: db, Backend: BackendSQLite}, nil
 	}
 	// Single open connection avoids SQLITE_BUSY under concurrent writes.
 	db.SetMaxOpenConns(1)

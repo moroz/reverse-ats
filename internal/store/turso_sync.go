@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,7 +43,21 @@ func resolveTursoSyncPath(defaultDBPath string) string {
 	return filepath.Join("data", "turso-sync.db")
 }
 
-func openTursoSync(tursoURL, token, defaultDBPath string) (*Store, error) {
+func isTursoFileLockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, turso.ErrTursoBusy) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "file is locked by another process") ||
+		strings.Contains(msg, "locking error") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database is busy")
+}
+
+func openTursoSync(tursoURL, token, defaultDBPath string, readOnly bool) (*Store, error) {
 	localPath := resolveTursoSyncPath(defaultDBPath)
 	if abs, err := filepath.Abs(localPath); err == nil {
 		localPath = abs
@@ -79,9 +94,11 @@ func openTursoSync(tursoURL, token, defaultDBPath string) (*Store, error) {
 		syncPath: localPath,
 		notifyCh: make(chan struct{}, 1),
 	}
-	if err := st.EnsureSchema(); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("turso sync schema: %w", err)
+	if !readOnly {
+		if err := st.EnsureSchema(); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("turso sync schema: %w", err)
+		}
 	}
 	return st, nil
 }

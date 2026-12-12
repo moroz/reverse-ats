@@ -129,7 +129,12 @@ func run(args []string) error {
 	}
 
 	paths := config.ResolvePaths()
-	st, err := store.Open(store.OpenOptions{DefaultPath: paths.DBPath})
+	readOnly := isReadOnlyCommand(cmd, rest)
+	st, err := store.Open(store.OpenOptions{
+		DefaultPath:      paths.DBPath,
+		ReadOnly:         readOnly,
+		RequireLocalSync: requiresLocalSync(cmd),
+	})
 	if err != nil {
 		return err
 	}
@@ -193,8 +198,7 @@ func run(args []string) error {
 		return cmdErr
 	}
 	// Auto-push any pending local writes to Turso Cloud after CLI mutations.
-	// Read-only commands have 0 pending CDC ops so PushPending does zero network I/O.
-	if st.SyncCapable() && os.Getenv("JOBHUNT_NO_AUTO_PUSH") == "" {
+	if !readOnly && st.SyncCapable() && os.Getenv("JOBHUNT_NO_AUTO_PUSH") == "" {
 		pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		_, pushErr := st.PushPending(pushCtx)
 		cancel()
@@ -203,6 +207,32 @@ func run(args []string) error {
 		}
 	}
 	return nil
+}
+
+func isReadOnlyCommand(cmd string, rest []string) bool {
+	switch cmd {
+	case "list", "next", "show", "stats":
+		return true
+	case "queue":
+		return len(rest) == 0 || rest[0] == "list" || strings.HasPrefix(rest[0], "-")
+	case "app":
+		return len(rest) == 0 || rest[0] == "show" || rest[0] == "list"
+	case "inbox":
+		return len(rest) > 0 && (rest[0] == "list" || rest[0] == "export")
+	case "triage":
+		return len(rest) > 0 && rest[0] == "export"
+	default:
+		return false
+	}
+}
+
+func requiresLocalSync(cmd string) bool {
+	switch cmd {
+	case "crm", "serve", "sync":
+		return true
+	default:
+		return false
+	}
 }
 
 func cmdInit() error {

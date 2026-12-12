@@ -1,6 +1,8 @@
 package store
 
 import (
+	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/moroz/reverse-ats/internal/model"
@@ -89,5 +91,47 @@ func TestStoreManualJobLifecycleAndCompanyHistory(t *testing.T) {
 	}
 	if stats.Counts[model.StatusRejected] != 2 || stats.Total != 2 {
 		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+func TestOpenReadOnlySQLite(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	rw, err := Open(OpenOptions{LocalPath: dbPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rw.Close()
+
+	id, _, err := rw.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/1",
+		Company: "Acme",
+		Title:   "Backend Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := Open(OpenOptions{LocalPath: dbPath, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("Open ReadOnly failed: %v", err)
+	}
+	defer ro.Close()
+
+	jobs, err := ro.ListNextQueue(5, false)
+	if err != nil || len(jobs) != 1 || jobs[0].ID != id {
+		t.Fatalf("ListNextQueue via ReadOnly: jobs=%+v err=%v", jobs, err)
+	}
+	if err := ro.SetStatus(id, model.StatusApplied, "test", ""); err == nil {
+		t.Fatalf("expected write to fail on ReadOnly store")
+	}
+}
+
+func TestIsTursoFileLockedError(t *testing.T) {
+	if !isTursoFileLockedError(errors.New("open turso sync db: turso: error: sync engine operation failed: database error: Locking error: Failed locking file '/tmp/turso-sync.db'. File is locked by another process")) {
+		t.Fatalf("expected tursogo file lock error to match")
+	}
+	if isTursoFileLockedError(errors.New("connection refused")) {
+		t.Fatalf("unexpected match for non-lock error")
 	}
 }
