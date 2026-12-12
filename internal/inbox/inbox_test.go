@@ -957,6 +957,27 @@ func TestClassifierConfirmationFalsePositives(t *testing.T) {
 			wantConf: "high",
 		},
 		{
+			name:     "WunderGraph exact landed + thanks again for applying confirmation",
+			subject:  "🚀 Your Application Has Landed at WunderGraph! Let the Journey Begin! 🌍",
+			body:     "Hi Karol,\n\nYour application just landed! You're officially on our radar.\nHere's what happens next:\n- Our team will personally review your application\n- If your experience aligns with our mission, we'll reach out to set up a chat within 2 to 3 days.\nThanks again for applying. You're awesome!",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Ashby exact thank you so much + we received your application",
+			subject:  "Thanks for your interest in Ashby!",
+			body:     "Hey Karol!\n\nThank you so much for applying to Ashby - we're letting you know that we received your application for the Staff Platform Engineer - EU role.\nWe review all applications and if there's a good fit we will be in touch shortly!",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
+			name:     "Databricks exact application received + goodtime.io notice",
+			subject:  "Thank you for applying to Databricks!",
+			body:     "Hi Karol,\n\nThanks for applying to Databricks! Your application for the Senior Software Engineer - Fullstack role has been received. We will review it shortly and reach out if there is a fit.\nPlease note that all official communication from Databricks will come from email addresses ending with @databricks.com or @goodtime.io (our meeting tool).",
+			wantLbl:  LabelReceived,
+			wantConf: "high",
+		},
+		{
 			name:     "Real unconditional not selected rejection",
 			subject:  "Application status update",
 			body:     "Thank you for applying. Unfortunately, you have not been selected for the Software Engineer role.",

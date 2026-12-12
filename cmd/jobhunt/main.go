@@ -83,7 +83,7 @@ CRM & Web UI
   stats [--json]
 
 Inbox
-  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--backfill] [--dry-run] [--llm-verify] [--json]
+  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--reclassify] [--backfill] [--dry-run] [--llm-verify] [--json]
                                     privacy-gated JMAP/IMAP scan (compresses & encrypts matched emails when JOBHUNT_SECRET_KEY_BASE is set)
   inbox list [--state open|handled|all] [--json]
                                     list persisted inbox items (metadata only)
@@ -1513,6 +1513,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	since := fs.Int("since", 60, "lookback days")
 	dryRun := fs.Bool("dry-run", false, "do not mutate DB or archive mail")
 	backfill := fs.Bool("backfill", false, "re-fetch and re-encrypt already-seen matched emails")
+	reclassify := fs.Bool("reclassify", false, "re-fetch and re-classify already-seen unarchived emails with current rules/LLM and archive newly confirmed ones")
 	archiveFlag := fs.Bool("archive", false, "archive matched confirmations and rejections out of INBOX")
 	noArchiveFlag := fs.Bool("no-archive", false, "disable archiving (strictly read-only)")
 	archiveMailbox := fs.String("archive-mailbox", "", "destination mailbox for archived mail (default: Archive)")
@@ -1551,6 +1552,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		SinceDays:   *since,
 		DryRun:      *dryRun,
 		Backfill:    *backfill,
+		Reclassify:  *reclassify,
 		LLM:         llmCfg,
 	})
 	if err != nil {
@@ -1580,8 +1582,12 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	if res.Backfilled > 0 {
 		bfNote = fmt.Sprintf(", %d backfilled (encrypted)", res.Backfilled)
 	}
-	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s%s\n",
-		res.Scanned, hdrs, res.Provider, res.Related, actNote, archNote, bfNote, dryNote)
+	rcNote := ""
+	if res.Reclassified > 0 {
+		rcNote = fmt.Sprintf(", %d reclassified", res.Reclassified)
+	}
+	fmt.Printf("scanned %d message headers (%s, via %s), %d related to your applications%s%s%s%s%s\n",
+		res.Scanned, hdrs, res.Provider, res.Related, rcNote, actNote, archNote, bfNote, dryNote)
 	if res.PendingAgentReview > 0 {
 		fmt.Printf("  %d non-confirmation alias email(s) queued for agent triage — run: jobhunt inbox export\n", res.PendingAgentReview)
 	}

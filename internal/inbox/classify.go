@@ -100,6 +100,7 @@ var (
 		regexp.MustCompile(`we('ve| have)? received your application`),
 		regexp.MustCompile(`(received|receipt of) your application`),
 		regexp.MustCompile(`your application .{0,100}(has been |was )?(received|submitted|confirmed)`),
+		regexp.MustCompile(`your application (just |has )?landed`),
 		regexp.MustCompile(`application (has been |was )?(received|submitted|confirmed)`),
 		regexp.MustCompile(`application confirmation`),
 		regexp.MustCompile(`successfully submitted your application`),
@@ -116,7 +117,7 @@ var (
 	}
 
 	receivedThanks = []*regexp.Regexp{
-		regexp.MustCompile(`thank(s| you) for (applying|your application|your interest|taking the time to apply)`),
+		regexp.MustCompile(`thank(s| you)( so much| again| very much)? for (applying|your application|your interest|taking the time to apply)`),
 		regexp.MustCompile(`we appreciate your interest`),
 		regexp.MustCompile(`we are reviewing your application`),
 		regexp.MustCompile(`our team (will|is) review(ing)? your (application|profile|resume|cv)`),
