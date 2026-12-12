@@ -93,13 +93,13 @@ func main() {
 
 	opts := setup.Options{
 		Dir:                    absDir,
-		CandidateName:          "Marek Kowalski",
+		CandidateName:          "Frito Pendejo",
 		RoleSummary:            "Senior Go & TypeScript backend/systems engineer, ~10 years. Strong in Postgres, distributed storage, and cloud infra.",
 		Cities:                 []string{"Amsterdam", "Utrecht"},
 		AcceptRemote:           true,
 		MinSalary:              85000,
 		Currency:               "EUR",
-		EmailAliasDomain:       "kowalski.dev",
+		EmailAliasDomain:       "pendejo.dev",
 		LLMProvider:            "agent",
 		StorageMode:            "sqlite",
 		Harnesses:              []setup.Harness{setup.HarnessAgy, setup.HarnessClaude},
@@ -143,9 +143,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/kestreldb/staff-go-storage-engineer/application",
 				ATSType:   "ashby",
-				Alias:     "kestreldb@kowalski.dev",
+				Alias:     "kestreldb@pendejo.dev",
 				SalaryAsk: "€120,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_Go_Systems.pdf",
+				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
 					"Why KestrelDB?":                      "I enjoy working close to storage engines and durability invariants. I built a zero-CGO local-first SQLite sync layer and enjoy debugging WAL/locking edge cases.",
 					"Work authorization in Netherlands?":  "Yes — EU citizen residing in Amsterdam, no sponsorship required.",
@@ -169,9 +169,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://boards.greenhouse.io/veldpay/jobs/7182901#app",
 				ATSType:   "greenhouse",
-				Alias:     "veldpay@kowalski.dev",
+				Alias:     "veldpay@pendejo.dev",
 				SalaryAsk: "€115,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_Backend.pdf",
+				CVVariant: "CV_Frito_Pendejo_Backend.pdf",
 				Answers: map[string]string{
 					"Experience with double-entry ledgers or idempotent queues?": "Designed transactional outbox pipelines in Postgres with advisory locks and idempotency keys for high-volume webhook delivery.",
 					"Desired annual base salary":                                 "€115,000",
@@ -193,9 +193,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://careers.nordicledger.io/o/senior-platform-engineer-go/c/new",
 				ATSType:   "recruitee",
-				Alias:     "nordicledger@kowalski.dev",
+				Alias:     "nordicledger@pendejo.dev",
 				SalaryAsk: "€105,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_Go_Systems.pdf",
+				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
 					"Why are you interested in NordicLedger?": "Clean Go + Postgres architecture and EU-native remote culture. I have worked on multi-currency invoicing and strict audit trails.",
 					"Salary expectation":                      "€105,000",
@@ -216,9 +216,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/heliostelemetry/senior-backend-go/application",
 				ATSType:   "ashby",
-				Alias:     "heliostelemetry@kowalski.dev",
+				Alias:     "heliostelemetry@pendejo.dev",
 				SalaryAsk: "€102,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_Go_Systems.pdf",
+				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
 					"What excites you about observability?": "Reducing diagnostic latency with small, predictable binaries and clean query ergonomics.",
 				},
@@ -237,9 +237,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.lever.co/bramblecloud/7b2a9d10-4c8e/apply",
 				ATSType:   "lever",
-				Alias:     "bramblecloud@kowalski.dev",
+				Alias:     "bramblecloud@pendejo.dev",
 				SalaryAsk: "€98,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_FullStack.pdf",
+				CVVariant: "CV_Frito_Pendejo_FullStack.pdf",
 			},
 		},
 		{
@@ -301,9 +301,9 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/canalgrid/senior-systems-engineer/application",
 				ATSType:   "ashby",
-				Alias:     "canalgrid@kowalski.dev",
+				Alias:     "canalgrid@pendejo.dev",
 				SalaryAsk: "€108,000 gross/yr",
-				CVVariant: "CV_Marek_Kowalski_Go_Systems.pdf",
+				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 			},
 		},
 		{
@@ -313,7 +313,7 @@ func main() {
 			Pros: []string{"Pure Go backend & SQLite edge caching"}, Cons: []string{"US East overlap afternoon meetings"},
 			Summary: "Build edge config distribution services in Go.", Description: "Waverly Systems delivers feature flags and config bundles globally.",
 			DaysAgo: 10, AppliedDaysAgo: 6,
-			App: &seedApp{ApplyURL: "https://boards.greenhouse.io/waverlysystems/jobs/449210", ATSType: "greenhouse", Alias: "waverlysystems@kowalski.dev", SalaryAsk: "€100,000"},
+			App: &seedApp{ApplyURL: "https://boards.greenhouse.io/waverlysystems/jobs/449210", ATSType: "greenhouse", Alias: "waverlysystems@pendejo.dev", SalaryAsk: "€100,000"},
 		},
 		{
 			URL: "https://jobs.lever.co/sableanalytics/senior-data-platform", Company: "Sable Analytics",
@@ -322,7 +322,7 @@ func main() {
 			Pros: []string{"SQL query planning & Go"}, Cons: []string{"Long interview loop (5 stages)"},
 			Summary: "Work on federated SQL query execution in Go.", Description: "Sable Analytics builds privacy-first web analytics for European publishers.",
 			DaysAgo: 21, AppliedDaysAgo: 18, // Stale (>14d)
-			App: &seedApp{ApplyURL: "https://jobs.lever.co/sableanalytics/senior-data-platform/apply", ATSType: "lever", Alias: "sableanalytics@kowalski.dev", SalaryAsk: "€100,000"},
+			App: &seedApp{ApplyURL: "https://jobs.lever.co/sableanalytics/senior-data-platform/apply", ATSType: "lever", Alias: "sableanalytics@pendejo.dev", SalaryAsk: "€100,000"},
 		},
 		{
 			URL: "https://careers.meridianrail.eu/o/staff-api-engineer", Company: "Meridian Rail",
@@ -331,7 +331,7 @@ func main() {
 			Pros: []string{"Public transit ticketing domain", "Modern Go + Postgres stack"}, Cons: []string{"Slow enterprise sales cycles"},
 			Summary: "Build real-time European rail booking and fare aggregation APIs.", Description: "Meridian Rail connects 40+ European rail operators through a single booking API.",
 			DaysAgo: 20, AppliedDaysAgo: 16, // Stale (>14d)
-			App: &seedApp{ApplyURL: "https://careers.meridianrail.eu/o/staff-api-engineer", ATSType: "recruitee", Alias: "meridianrail@kowalski.dev", SalaryAsk: "€102,000"},
+			App: &seedApp{ApplyURL: "https://careers.meridianrail.eu/o/staff-api-engineer", ATSType: "recruitee", Alias: "meridianrail@pendejo.dev", SalaryAsk: "€102,000"},
 		},
 		{
 			URL: "https://jobs.ashbyhq.com/lindenbio/senior-software-engineer", Company: "Linden Bio",
@@ -547,57 +547,57 @@ func main() {
 	emails := []seedEmail{
 		{
 			Company: "KestrelDB", Label: "next_step", Confidence: "high",
-			Evidence: "matched alias kestreldb@kowalski.dev + interview scheduling keywords",
+			Evidence: "matched alias kestreldb@pendejo.dev + interview scheduling keywords",
 			DaysAgo:  1, Archived: false, State: "open",
 			From: "elena.voss@kestreldb.io", FromName: "Elena Voss (KestrelDB Recruiting)",
-			To: "kestreldb@kowalski.dev",
+			To: "kestreldb@pendejo.dev",
 			Subject: "Invitation: Technical Deep-Dive — Staff Go Storage Engineer at KestrelDB",
-			Body: "Hi Marek,\n\nThanks again for a great initial chat yesterday. The storage team loved hearing about your local-first SQLite sync and WAL replication work.\n\nWe would love to invite you to a 60-minute technical deep-dive with Bram (Principal Storage Engineer) and Jonas (CTO) this Thursday at 14:00 CET. No whiteboard trivia — we'll walk through a real compaction & crash-recovery design problem together.\n\nPlease reply to confirm whether Thursday 14:00 CET works for you, and we will send over the calendar invite.\n\nBest,\nElena Voss\nTalent Partner, KestrelDB (Amsterdam)",
+			Body: "Hi Frito,\n\nThanks again for a great initial chat yesterday. The storage team loved hearing about your local-first SQLite sync and WAL replication work.\n\nWe would love to invite you to a 60-minute technical deep-dive with Bram (Principal Storage Engineer) and Jonas (CTO) this Thursday at 14:00 CET. No whiteboard trivia — we'll walk through a real compaction & crash-recovery design problem together.\n\nPlease reply to confirm whether Thursday 14:00 CET works for you, and we will send over the calendar invite.\n\nBest,\nElena Voss\nTalent Partner, KestrelDB (Amsterdam)",
 		},
 		{
 			Company: "CanalGrid", Label: "unknown", Confidence: "low",
-			Evidence: "matched alias canalgrid@kowalski.dev — follow-up question from hiring manager",
+			Evidence: "matched alias canalgrid@pendejo.dev — follow-up question from hiring manager",
 			DaysAgo:  2, Archived: false, State: "open",
 			From: "pieter@canalgrid.nl", FromName: "Pieter de Vries (CanalGrid)",
-			To: "canalgrid@kowalski.dev",
+			To: "canalgrid@pendejo.dev",
 			Subject: "Quick question on your CanalGrid application",
-			Body: "Hi Marek,\n\nThanks for applying to our Senior Distributed Systems Engineer role. Before we schedule an intro call, could you share whether you're open to occasional visits to our Amsterdam Science Park lab (roughly once a month when testing hardware gateways)?\n\nLooking forward to hearing from you,\nPieter",
+			Body: "Hi Frito,\n\nThanks for applying to our Senior Distributed Systems Engineer role. Before we schedule an intro call, could you share whether you're open to occasional visits to our Amsterdam Science Park lab (roughly once a month when testing hardware gateways)?\n\nLooking forward to hearing from you,\nPieter",
 		},
 		{
 			Company: "Waverly Systems", Label: "received", Confidence: "high",
-			Evidence: "matched alias waverlysystems@kowalski.dev + confirmation regex (auto-archived)",
+			Evidence: "matched alias waverlysystems@pendejo.dev + confirmation regex (auto-archived)",
 			DaysAgo:  6, Archived: true, State: "handled",
 			From: "no-reply@greenhouse.io", FromName: "Waverly Systems Hiring",
-			To: "waverlysystems@kowalski.dev",
+			To: "waverlysystems@pendejo.dev",
 			Subject: "Thank you for applying to Waverly Systems",
-			Body: "Hi Marek,\n\nWe have received your application for the Senior Backend Engineer (Go) position at Waverly Systems. Our engineering hiring team reviews every application directly and will follow up within 5 business days.\n\nBest regards,\nWaverly Systems Team",
+			Body: "Hi Frito,\n\nWe have received your application for the Senior Backend Engineer (Go) position at Waverly Systems. Our engineering hiring team reviews every application directly and will follow up within 5 business days.\n\nBest regards,\nWaverly Systems Team",
 		},
 		{
 			Company: "VeldPay", Label: "received", Confidence: "high",
-			Evidence: "matched alias veldpay@kowalski.dev + confirmation regex (auto-archived)",
+			Evidence: "matched alias veldpay@pendejo.dev + confirmation regex (auto-archived)",
 			DaysAgo:  12, Archived: true, State: "handled",
 			From: "careers@veldpay.eu", FromName: "VeldPay Careers",
-			To: "veldpay@kowalski.dev",
+			To: "veldpay@pendejo.dev",
 			Subject: "Application received — Principal Backend Engineer (Payments Ledger)",
-			Body: "Hello Marek,\n\nThank you for applying to VeldPay. Your application for Principal Backend Engineer (Payments Ledger) is in review.\n\nKind regards,\nVeldPay Talent Team",
+			Body: "Hello Frito,\n\nThank you for applying to VeldPay. Your application for Principal Backend Engineer (Payments Ledger) is in review.\n\nKind regards,\nVeldPay Talent Team",
 		},
 		{
 			Company: "Cobblestone", Label: "rejected", Confidence: "high",
-			Evidence: "matched alias cobblestone@kowalski.dev + rejection regex (auto-archived)",
+			Evidence: "matched alias cobblestone@pendejo.dev + rejection regex (auto-archived)",
 			DaysAgo:  5, Archived: true, State: "handled",
 			From: "talent@cobblestone.dev", FromName: "Cobblestone Recruiting",
-			To: "cobblestone@kowalski.dev",
+			To: "cobblestone@pendejo.dev",
 			Subject: "Update on your application to Cobblestone",
-			Body: "Hi Marek,\n\nThank you for taking the time to apply for the Senior Full-Stack Engineer role at Cobblestone. After carefully reviewing your background, we have decided not to move forward at this stage as we are prioritizing candidates with deeper React Native experience.\n\nWe wish you all the best in your search.\n\nBest,\nCobblestone Team",
+			Body: "Hi Frito,\n\nThank you for taking the time to apply for the Senior Full-Stack Engineer role at Cobblestone. After carefully reviewing your background, we have decided not to move forward at this stage as we are prioritizing candidates with deeper React Native experience.\n\nWe wish you all the best in your search.\n\nBest,\nCobblestone Team",
 		},
 		{
 			Company: "Asteria Cloud", Label: "rejected", Confidence: "high",
-			Evidence: "matched alias asteria@kowalski.dev + rejection regex (auto-archived)",
+			Evidence: "matched alias asteria@pendejo.dev + rejection regex (auto-archived)",
 			DaysAgo:  8, Archived: true, State: "handled",
 			From: "no-reply@asteriacloud.eu", FromName: "Asteria Cloud Hiring",
-			To: "asteria@kowalski.dev",
+			To: "asteria@pendejo.dev",
 			Subject: "Your application for Staff Developer Experience Engineer",
-			Body: "Hi Marek,\n\nUnfortunately we have put this role on hold for Q1 while we finalize our platform roadmap, so we will not be moving forward right now. Thank you for your interest in Asteria Cloud.\n\nRegards,\nAsteria Cloud Recruiting",
+			Body: "Hi Frito,\n\nUnfortunately we have put this role on hold for Q1 while we finalize our platform roadmap, so we will not be moving forward right now. Thank you for your interest in Asteria Cloud.\n\nRegards,\nAsteria Cloud Recruiting",
 		},
 	}
 
