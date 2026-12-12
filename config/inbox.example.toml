@@ -1,0 +1,35 @@
+# Privacy-gated inbox scan settings (Fastmail JMAP or IMAP).
+# Secrets (FASTMAIL_API_TOKEN or IMAP_PASSWORD) ALWAYS live in ~/.config/jobhunt/secrets.env, never here.
+
+# "auto" uses JMAP when FASTMAIL_API_TOKEN (or JMAP_TOKEN) is set,
+# otherwise falls back to IMAP (IMAP_HOST / IMAP_USER / IMAP_PASSWORD).
+provider = "auto"
+
+# Custom domain for per-company email aliases (e.g. acme@example.dev, globex@example.dev).
+# Matches To / Delivered-To / X-Delivered-To headers in Stage 1 before fetching subjects or bodies.
+# Can also be set via INBOX_ALIAS_DOMAIN in ~/.config/jobhunt/secrets.env.
+# aliasDomain = "example.dev"
+
+# Standard email address(es) used with +company subaddressing (e.g. Gmail/Fastmail):
+# "alice@gmail.com" matches To / Delivered-To / X-Delivered-To: alice+acme@gmail.com.
+# Can also be set via INBOX_PLUS_ADDRESS in ~/.config/jobhunt/secrets.env.
+# plusAddress = "alice@gmail.com"
+
+# Mailboxes to scan. Fastmail users often archive mail out of INBOX:
+mailboxes = ["INBOX", "Archive"]
+
+# If true, high-confidence interview invites ("next_step") automatically advance
+# jobs from "applied" -> "interviewing". When false, they add a timeline event only.
+autoInterviewing = false
+
+# If true, archive high-confidence application confirmations ("received") and rejections ("rejected")
+# out of INBOX into archiveMailbox. Interview invites ("next_step") always stay in INBOX.
+# Note: for Fastmail JMAP, archiving requires Mail read+write scope on your API token.
+# Set to false (or pass --no-archive) for strictly read-only mode.
+archiveHandled = true
+archiveMailbox = "Archive"
+
+# Optional explicit alias local-part -> company name overrides for non-obvious slugs.
+# Keep this section last: top-level settings must stay above it.
+# [aliases]
+# acme-eng = "Acme"

@@ -108,7 +108,7 @@ func ExportAgentReview(
 	aliasDomains := resolveAliasDomains(opts, secrets)
 	plusAddresses := resolvePlusAddresses(opts, secrets)
 	if len(aliasDomains) == 0 && len(plusAddresses) == 0 {
-		return nil, errors.New("inbox export requires aliasDomain or plusAddress in config/inbox.jsonc (only job-specific alias emails may be sent to an LLM)")
+		return nil, errors.New("inbox export requires aliasDomain or plusAddress in config/inbox.toml (only job-specific alias emails may be sent to an LLM)")
 	}
 	if state == "" {
 		state = "open"

@@ -3,26 +3,98 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
-func TestParseJSONC(t *testing.T) {
-	input := `{ // line comment
-		"a": "http://example.com/a, ]", /* block comment */
-		"b": [1, 2,],
-	}`
-	var out struct {
-		A string `json:"a"`
-		B []int  `json:"b"`
+func TestExampleConfigsLoad(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"profile", "llm", "inbox", "applicant-profile"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "config", name+".example.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name+".toml"), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := ParseJSONC([]byte(input), &out); err != nil {
-		t.Fatalf("ParseJSONC failed: %v", err)
+	paths := Paths{ConfigDir: dir}
+
+	p, err := LoadProfile(paths)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if out.A != "http://example.com/a, ]" {
-		t.Fatalf("got A=%q", out.A)
+	if p.Salary == nil || p.Salary.MinYearly != 75000 || p.Salary.RejectIfBelow == nil || !*p.Salary.RejectIfBelow {
+		t.Fatalf("got salary %+v", p.Salary)
 	}
-	if len(out.B) != 2 || out.B[0] != 1 || out.B[1] != 2 {
-		t.Fatalf("got B=%v", out.B)
+	if !p.Location.AcceptRemote || len(p.Location.Cities) != 2 || p.Languages == nil || p.CVPath != "config/cv.md" {
+		t.Fatalf("got profile %+v", p)
+	}
+	if p.MaxPostingAgeDays != 45 || p.EffectiveAutoSkipBelow() != 35 {
+		t.Fatalf("top-level settings were not read: %+v", p)
+	}
+
+	l, err := LoadLLM(paths)
+	if err != nil || l.APIKeyEnv != "ANTHROPIC_API_KEY" || l.MaxDescriptionChars != 7000 {
+		t.Fatalf("got llm %+v, err %v", l, err)
+	}
+	in, err := LoadInbox(paths)
+	if err != nil || !in.ArchiveHandled || len(in.Mailboxes) != 2 {
+		t.Fatalf("got inbox %+v, err %v", in, err)
+	}
+	ap, err := LoadApplicantProfile(paths)
+	if err != nil || ap.FullName == "" || ap.SalaryTierAnnualEur.Mid == 0 || len(ap.Languages) == 0 {
+		t.Fatalf("got applicant-profile %+v, err %v", ap, err)
+	}
+}
+
+func writeConfig(t *testing.T, file, content string) Paths {
+	t.Helper()
+	paths := Paths{ConfigDir: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(paths.ConfigDir, file), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return paths
+}
+
+var loaders = map[string]func(Paths) error{
+	"profile":           func(p Paths) error { _, err := LoadProfileOptional(p); return err },
+	"inbox":             func(p Paths) error { _, err := LoadInbox(p); return err },
+	"llm":               func(p Paths) error { _, err := LoadLLM(p); return err },
+	"applicant-profile": func(p Paths) error { _, err := LoadApplicantProfile(p); return err },
+}
+
+func TestMissingOptionalConfigs(t *testing.T) {
+	for _, name := range []string{"profile", "inbox"} {
+		if err := loaders[name](Paths{ConfigDir: t.TempDir()}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Ignoring a leftover JSONC file would silently fall back to defaults.
+func TestLegacyJSONCIsRejected(t *testing.T) {
+	for name, load := range loaders {
+		err := load(writeConfig(t, name+".jsonc", "{}"))
+		if err == nil || !strings.Contains(err.Error(), name+".jsonc is no longer read") {
+			t.Errorf("%s: got err %v", name, err)
+		}
+	}
+}
+
+func TestBrokenAndMisplacedSettingsAreRejected(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"profile", "summary = ", "parse"},
+		{"profile", "[location]\nacceptRemote = true\nmaxPostingAgeDays = 10\n", "location.maxPostingAgeDays"},
+		{"llm", "providr = \"agent\"\n", "providr"},
+		{"inbox", "archiveHanlded = false\n", "archiveHanlded"},
+		{"inbox", "[aliases]\nacme-eng = \"Acme\"\naliasDomain = \"example.dev\"\n", "aliasDomain is inside [aliases]"},
+		{"applicant-profile", "unknownKey = true\n", "unknownKey"},
+	} {
+		err := loaders[tc.name](writeConfig(t, tc.name+".toml", tc.content))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %q: got err %v", tc.name, tc.content, err)
+		}
 	}
 }
 
