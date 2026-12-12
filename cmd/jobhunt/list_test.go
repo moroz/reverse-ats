@@ -39,3 +39,16 @@ func TestListJobsPagesPastStoreCap(t *testing.T) {
 		}
 	}
 }
+
+func TestListJobsEmptyIsNotNil(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, limit := range []int{0, 50} {
+		if rows, err := listJobs(st, store.ListJobsFilter{}, limit); err != nil || rows == nil {
+			t.Errorf("limit %d: got %v, err %v", limit, rows, err)
+		}
+	}
+}

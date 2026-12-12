@@ -49,6 +49,10 @@ jobhunt run                             # ingest → prefilter → triage → sh
 jobhunt crm                             # http://127.0.0.1:4321
 ```
 
+### Upgrading from JSONC
+
+Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops with an error if it finds only the old file. To convert one, keep the key names, write `"key": value` as `key = value` and `//` as `#`, and turn nested objects into `[sections]` (`"salary": { … }` becomes `[salary]`). Top-level settings must come before the first `[section]`. Unknown or misplaced settings are reported as errors.
+
 ## Commands
 
 ### Pipeline

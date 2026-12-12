@@ -44,18 +44,51 @@ func TestExampleConfigsLoad(t *testing.T) {
 	}
 }
 
-// A missing inbox config is fine, but ignoring a leftover JSONC one would silently
-// turn off alias matching.
-func TestLoadInboxRejectsLegacyJSONC(t *testing.T) {
+func writeConfig(t *testing.T, file, content string) Paths {
+	t.Helper()
 	paths := Paths{ConfigDir: t.TempDir()}
-	if _, err := LoadInbox(paths); err != nil {
-		t.Fatalf("missing inbox config: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(paths.ConfigDir, "inbox.jsonc"), []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(paths.ConfigDir, file), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadInbox(paths); err == nil || !strings.Contains(err.Error(), "inbox.toml") {
-		t.Fatalf("got err %v", err)
+	return paths
+}
+
+var loaders = map[string]func(Paths) error{
+	"profile": func(p Paths) error { _, err := LoadProfileOptional(p); return err },
+	"inbox":   func(p Paths) error { _, err := LoadInbox(p); return err },
+	"llm":     func(p Paths) error { _, err := LoadLLM(p); return err },
+}
+
+func TestMissingOptionalConfigs(t *testing.T) {
+	for _, name := range []string{"profile", "inbox"} {
+		if err := loaders[name](Paths{ConfigDir: t.TempDir()}); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Ignoring a leftover JSONC file would silently fall back to defaults.
+func TestLegacyJSONCIsRejected(t *testing.T) {
+	for name, load := range loaders {
+		err := load(writeConfig(t, name+".jsonc", "{}"))
+		if err == nil || !strings.Contains(err.Error(), name+".jsonc is no longer read") {
+			t.Errorf("%s: got err %v", name, err)
+		}
+	}
+}
+
+func TestBrokenAndMisplacedSettingsAreRejected(t *testing.T) {
+	for _, tc := range []struct{ name, content, want string }{
+		{"profile", "summary = ", "parse"},
+		{"profile", "[location]\nacceptRemote = true\nmaxPostingAgeDays = 10\n", "location.maxPostingAgeDays"},
+		{"llm", "providr = \"agent\"\n", "providr"},
+		{"inbox", "archiveHanlded = false\n", "archiveHanlded"},
+		{"inbox", "[aliases]\nacme-eng = \"Acme\"\naliasDomain = \"example.dev\"\n", "aliasDomain is inside [aliases]"},
+	} {
+		err := loaders[tc.name](writeConfig(t, tc.name+".toml", tc.content))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s %q: got err %v", tc.name, tc.content, err)
+		}
 	}
 }
 

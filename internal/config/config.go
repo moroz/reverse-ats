@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strings"
@@ -137,10 +138,15 @@ type InboxConfig struct {
 	StoreEmails      *bool             `toml:"storeEmails"`
 }
 
-// hasLegacyConfig reports whether a JSONC config from before the move to TOML is still around.
-func hasLegacyConfig(paths Paths, name string) bool {
-	_, err := os.Stat(filepath.Join(paths.ConfigDir, name+".jsonc"))
-	return err == nil
+// NeedsConversion reports whether config/<name>.jsonc, from before the move to TOML,
+// exists without a config/<name>.toml to replace it.
+func NeedsConversion(paths Paths, name string) bool {
+	return !exists(paths, name+".toml") && exists(paths, name+".jsonc")
+}
+
+func exists(paths Paths, file string) bool {
+	_, err := os.Stat(filepath.Join(paths.ConfigDir, file))
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
 func LoadConfigFile[T any](paths Paths, name string) (T, error) {
@@ -149,16 +155,26 @@ func LoadConfigFile[T any](paths Paths, name string) (T, error) {
 	raw, err := os.ReadFile(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			if hasLegacyConfig(paths, name) {
-				return zero, fmt.Errorf("config/%s.jsonc is no longer read — convert it to config/%s.toml", name, name)
+			if NeedsConversion(paths, name) {
+				return zero, fmt.Errorf("config/%s.jsonc is no longer read — convert it to config/%s.toml (see \"Upgrading from JSONC\" in the README)", name, name)
 			}
 			return zero, fmt.Errorf("missing config/%s.toml — run \"jobhunt init\" and edit it", name)
 		}
 		return zero, fmt.Errorf("read %s: %w", p, err)
 	}
 	var out T
-	if err := toml.Unmarshal(raw, &out); err != nil {
+	md, err := toml.Decode(string(raw), &out)
+	if err != nil {
 		return zero, fmt.Errorf("parse %s: %w", p, err)
+	}
+	// A top-level key below a [section] belongs to that section, so ignoring
+	// unknown keys would silently drop settings that are merely misplaced.
+	if unknown := md.Undecoded(); len(unknown) > 0 {
+		keys := make([]string, len(unknown))
+		for i, k := range unknown {
+			keys[i] = k.String()
+		}
+		return zero, fmt.Errorf("parse %s: unknown settings: %s (check the spelling, and keep top-level settings above the first [section])", p, strings.Join(keys, ", "))
 	}
 	return out, nil
 }
@@ -167,12 +183,17 @@ func LoadProfile(paths Paths) (Profile, error) {
 	return LoadConfigFile[Profile](paths, "profile")
 }
 
-func LoadProfileOptional(paths Paths) Profile {
-	p, err := LoadProfile(paths)
-	if err != nil {
-		return Profile{}
+// LoadProfileOptional returns defaults when there is no profile, but still fails on a broken or unconverted one.
+func LoadProfileOptional(paths Paths) (Profile, error) {
+	return loadOptional[Profile](paths, "profile")
+}
+
+func loadOptional[T any](paths Paths, name string) (T, error) {
+	if !exists(paths, name+".toml") && !NeedsConversion(paths, name) {
+		var zero T
+		return zero, nil
 	}
-	return p
+	return LoadConfigFile[T](paths, name)
 }
 
 func LoadLLM(paths Paths) (LLMConfig, error) {
@@ -180,11 +201,20 @@ func LoadLLM(paths Paths) (LLMConfig, error) {
 }
 
 func LoadInbox(paths Paths) (InboxConfig, error) {
-	p := filepath.Join(paths.ConfigDir, "inbox.toml")
-	if _, err := os.Stat(p); errors.Is(err, fs.ErrNotExist) && !hasLegacyConfig(paths, "inbox") {
-		return InboxConfig{}, nil
+	cfg, err := loadOptional[InboxConfig](paths, "inbox")
+	if err != nil {
+		return InboxConfig{}, err
 	}
-	return LoadConfigFile[InboxConfig](paths, "inbox")
+	// [aliases] accepts any key, so a setting placed below it has to be caught by name.
+	t := reflect.TypeFor[InboxConfig]()
+	for alias := range cfg.Aliases {
+		for i := range t.NumField() {
+			if key := t.Field(i).Tag.Get("toml"); strings.EqualFold(alias, key) {
+				return InboxConfig{}, fmt.Errorf("config/inbox.toml: %s is inside [aliases]; move it above the first [section]", key)
+			}
+		}
+	}
+	return cfg, nil
 }
 
 func SecretsPath() string {

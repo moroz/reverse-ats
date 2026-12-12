@@ -211,14 +211,22 @@ func cmdInit() error {
 		return nil
 	}
 
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "profile.toml"), jobhunt.ProfileExampleTOML, "config/profile.toml"); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "llm.toml"), jobhunt.LLMExampleTOML, "config/llm.toml"); err != nil {
-		return err
-	}
-	if err := writeIfMissing(filepath.Join(paths.ConfigDir, "inbox.toml"), jobhunt.InboxExampleTOML, "config/inbox.toml"); err != nil {
-		return err
+	for _, c := range []struct {
+		name    string
+		example []byte
+	}{
+		{"profile", jobhunt.ProfileExampleTOML},
+		{"llm", jobhunt.LLMExampleTOML},
+		{"inbox", jobhunt.InboxExampleTOML},
+	} {
+		// Writing defaults here would hide the settings still in the old file.
+		if config.NeedsConversion(paths, c.name) {
+			fmt.Fprintf(os.Stderr, "warning: config/%s.jsonc is no longer read; convert it to config/%s.toml (not creating a default)\n", c.name, c.name)
+			continue
+		}
+		if err := writeIfMissing(filepath.Join(paths.ConfigDir, c.name+".toml"), c.example, "config/"+c.name+".toml"); err != nil {
+			return err
+		}
 	}
 	if err := writeIfMissing(filepath.Join(paths.PromptDir, "triage.md"), []byte(jobhunt.DefaultTriagePrompt), "prompts/triage.md"); err != nil {
 		return err
@@ -393,7 +401,10 @@ func cmdShortlist(st *store.Store, paths config.Paths, args []string) error {
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
 	}
-	p := config.LoadProfileOptional(paths)
+	p, err := config.LoadProfileOptional(paths)
+	if err != nil {
+		return err
+	}
 	size := *n
 	if size <= 0 {
 		size = p.EffectiveShortlistSize()
@@ -469,10 +480,11 @@ func cmdRun(ctx context.Context, st *store.Store, paths config.Paths, args []str
 // listJobs pages through the store, which caps a single query at listPageSize rows.
 func listJobs(st *store.Store, f store.ListJobsFilter, limit int) ([]model.JobRow, error) {
 	const listPageSize = 1000
+	rows := []model.JobRow{} // not nil, so an empty list prints as [] in JSON
 	if limit <= 0 {
-		return st.ListJobs(f)
+		page, err := st.ListJobs(f)
+		return append(rows, page...), err
 	}
-	rows := []model.JobRow{}
 	for len(rows) < limit {
 		f.Offset = len(rows)
 		f.Limit = min(limit-len(rows), listPageSize)
@@ -1222,7 +1234,10 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	if err != nil {
 		return fmt.Errorf("embedded web UI: %w", err)
 	}
-	prof := config.LoadProfileOptional(paths)
+	prof, err := config.LoadProfileOptional(paths)
+	if err != nil {
+		return err
+	}
 	mailCipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
 	if err != nil {
 		return fmt.Errorf("mail encryption key: %w", err)
