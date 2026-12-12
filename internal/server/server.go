@@ -259,6 +259,7 @@ func (s *Server) registerRoutes() {
 	api.PATCH("/inbox/:id", s.handleResolveInboxItem)
 	api.POST("/inbox/scan", s.handleInboxScan)
 	api.POST("/inbox/reclassify", s.handleInboxReclassify)
+	api.POST("/sync", s.handleSync)
 
 	s.echo.RouteNotFound("/api/*", func(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusNotFound, "Not found")
@@ -581,8 +582,25 @@ func (s *Server) handleMeta(c *echo.Context) error {
 	return c.JSON(http.StatusOK, map[string]any{
 		"cvNamePrefix": s.opts.CVNamePrefix,
 		"backend":      string(s.store.Backend),
+		"syncCapable":  s.store.SyncCapable(),
 		"version":      s.opts.Version,
 	})
+}
+
+func (s *Server) handleSync(c *echo.Context) error {
+	if !s.store.SyncCapable() {
+		return echo.NewHTTPError(http.StatusBadRequest, "Turso local sync is not active for this store")
+	}
+	res, err := s.store.Sync(c.Request().Context(), true, true)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadGateway, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("manual turso sync completed",
+		slog.Bool("pulled", res.Pulled),
+		slog.Bool("pushed", res.Pushed),
+		slog.Int64("pending_ops", res.PendingOps),
+	)
+	return c.JSON(http.StatusOK, res)
 }
 
 func (s *Server) handleStats(c *echo.Context) error {

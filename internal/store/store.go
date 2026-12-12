@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
+	turso "turso.tech/database/tursogo"
 
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
@@ -127,8 +129,12 @@ const (
 var ErrNotFound = errors.New("job not found")
 
 type Store struct {
-	DB      *sql.DB
-	Backend Backend
+	DB       *sql.DB
+	Backend  Backend
+	syncDB   *turso.TursoSyncDb
+	syncPath string
+	syncMu   sync.Mutex
+	notifyCh chan struct{}
 }
 
 type OpenOptions struct {
@@ -197,6 +203,10 @@ func Open(opts OpenOptions) (*Store, error) {
 			return nil, err
 		}
 		if hasTurso {
+			mode := strings.ToLower(strings.TrimSpace(os.Getenv("JOBHUNT_TURSO_MODE")))
+			if mode != "http" && !strings.HasPrefix(tursoURL, "http://") {
+				return openTursoSync(tursoURL, token, opts.DefaultPath)
+			}
 			u, err := url.Parse(tursoURL)
 			if err != nil {
 				return nil, err
@@ -349,7 +359,11 @@ func (s *Store) WithTx(fn func(tx *sql.Tx) error) error {
 		_ = tx.Rollback()
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.NotifyWrite()
+	return nil
 }
 
 const jobSelectColumns = `id, fingerprint, company, company_norm, title, title_norm,
@@ -1287,6 +1301,9 @@ func (s *Store) UpdateInboxItemClassification(id int64, label, confidence, evide
 		 WHERE id = ?`,
 		label, confidence, evidence, actionState, resolvedAt, id,
 	)
+	if err == nil {
+		s.NotifyWrite()
+	}
 	return err
 }
 

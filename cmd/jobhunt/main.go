@@ -47,9 +47,11 @@ Pipeline
   shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
 
 CRM & Web UI
-  crm [--host 127.0.0.1] [--port 4321] [--log-level info] [--log-format text|json]
-                                    serve the embedded reverse-ATS web UI + JSON API
+  crm [--host 127.0.0.1] [--port 4321] [--sync-interval 30s] [--log-level info] [--log-format text|json]
+                                    serve the embedded reverse-ATS web UI + JSON API (with background Turso sync)
   serve [--host ...] [--port ...]   alias for crm
+  sync [--pull] [--push] [--stats] [--json]
+                                    sync local Turso replica with remote Turso Cloud
   list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
@@ -129,48 +131,65 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	var cmdErr error
 	switch cmd {
 	case "ingest":
-		return cmdIngest(st, paths, rest)
+		cmdErr = cmdIngest(st, paths, rest)
 	case "dedup":
 		merged, err := ingest.DedupPass(st)
 		if err != nil {
-			return err
+			cmdErr = err
+		} else {
+			fmt.Printf("merged %d duplicate(s)\n", merged)
 		}
-		fmt.Printf("merged %d duplicate(s)\n", merged)
-		return nil
 	case "prefilter":
-		return cmdPrefilter(st, paths, rest)
+		cmdErr = cmdPrefilter(st, paths, rest)
 	case "triage":
-		return cmdTriage(ctx, st, paths, rest)
+		cmdErr = cmdTriage(ctx, st, paths, rest)
 	case "shortlist":
-		return cmdShortlist(st, paths, rest)
+		cmdErr = cmdShortlist(st, paths, rest)
 	case "run":
-		return cmdRun(ctx, st, paths, rest)
+		cmdErr = cmdRun(ctx, st, paths, rest)
 	case "list":
-		return cmdList(st, rest)
+		cmdErr = cmdList(st, rest)
 	case "show":
-		return cmdShow(st, rest)
+		cmdErr = cmdShow(st, rest)
 	case "add":
-		return cmdAdd(st, rest)
+		cmdErr = cmdAdd(st, rest)
 	case "applied":
-		return cmdApplied(st, rest)
+		cmdErr = cmdApplied(st, rest)
 	case "status":
-		return cmdStatus(st, rest)
+		cmdErr = cmdStatus(st, rest)
 	case "note":
-		return cmdNote(st, rest)
+		cmdErr = cmdNote(st, rest)
 	case "app":
-		return cmdApp(st, rest)
+		cmdErr = cmdApp(st, rest)
 	case "stats":
-		return cmdStats(st, rest)
+		cmdErr = cmdStats(st, rest)
 	case "inbox":
-		return cmdInbox(ctx, st, paths, rest)
+		cmdErr = cmdInbox(ctx, st, paths, rest)
+	case "sync":
+		return cmdSync(ctx, st, rest)
 	case "crm", "serve":
 		return cmdCRM(ctx, st, paths, rest)
 	default:
 		fmt.Print(helpText)
 		return fmt.Errorf("unknown command %q", cmd)
 	}
+	if cmdErr != nil {
+		return cmdErr
+	}
+	// Auto-push any pending local writes to Turso Cloud after CLI mutations.
+	// Read-only commands have 0 pending CDC ops so PushPending does zero network I/O.
+	if st.SyncCapable() && os.Getenv("JOBHUNT_NO_AUTO_PUSH") == "" {
+		pushCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, pushErr := st.PushPending(pushCtx)
+		cancel()
+		if pushErr != nil {
+			slog.Warn("local write saved; Turso push deferred (will retry on next sync)", "err", pushErr)
+		}
+	}
+	return nil
 }
 
 func cmdInit() error {
@@ -1130,10 +1149,46 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	return nil
 }
 
+func cmdSync(ctx context.Context, st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	doPull := fs.Bool("pull", false, "pull remote changes only")
+	doPush := fs.Bool("push", false, "push local changes only")
+	statsOnly := fs.Bool("stats", false, "print local sync stats without network I/O")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	if !st.SyncCapable() {
+		return errors.New("sync requires a Turso-backed store (set TURSO_DATABASE_URL and TURSO_AUTH_TOKEN, and unset JOBHUNT_DB)")
+	}
+	var res store.SyncResult
+	var err error
+	if *statsOnly {
+		res, err = st.SyncStats(ctx)
+	} else {
+		pull, push := *doPull, *doPush
+		if !pull && !push {
+			pull, push = true, true
+		}
+		res, err = st.Sync(ctx, pull, push)
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(res)
+		return nil
+	}
+	fmt.Printf("sync (%s): pulled=%v pushed=%v pending_ops=%d wal=%dB\n",
+		res.LocalPath, res.Pulled, res.Pushed, res.PendingOps, res.MainWalBytes)
+	return nil
+}
+
 func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
 	fs := flag.NewFlagSet("crm", flag.ContinueOnError)
 	host := fs.String("host", "127.0.0.1", "bind host")
 	port := fs.Int("port", 4321, "bind port")
+	syncInterval := fs.Duration("sync-interval", 30*time.Second, "background Turso sync interval (0 to disable)")
 	logLevel := fs.String("log-level", os.Getenv("LOG_LEVEL"), "log level (debug|info|warn|error)")
 	logFormat := fs.String("log-format", os.Getenv("LOG_FORMAT"), "log format (text|json)")
 	if err := parseFlexibleFlags(fs, args); err != nil {
@@ -1150,6 +1205,10 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	mailCipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
 	if err != nil {
 		return fmt.Errorf("mail encryption key: %w", err)
+	}
+	if st.SyncCapable() && *syncInterval > 0 {
+		waitSync := st.StartBackgroundSync(ctx, *syncInterval, logger)
+		defer waitSync()
 	}
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	ln, err := net.Listen("tcp", addr)
@@ -1171,6 +1230,7 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	logger.Info("starting jobhunt CRM",
 		slog.String("url", fmt.Sprintf("http://%s:%d", *host, actualPort)),
 		slog.String("backend", string(st.Backend)),
+		slog.Bool("turso_sync", st.SyncCapable()),
 		slog.String("version", version),
 	)
 

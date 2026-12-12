@@ -22,7 +22,6 @@ build-all: build-web
 	CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/jobhunt-darwin-amd64 ./cmd/jobhunt
 	CGO_ENABLED=0 GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/jobhunt-darwin-arm64 ./cmd/jobhunt
 	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/jobhunt-windows-amd64.exe ./cmd/jobhunt
-	CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -trimpath -ldflags "$(LDFLAGS)" -o dist/jobhunt-windows-arm64.exe ./cmd/jobhunt
 
 test:
 	go test -race ./...
