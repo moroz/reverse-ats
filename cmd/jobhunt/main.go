@@ -1594,6 +1594,17 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		waitSync := st.StartBackgroundSync(ctx, *syncInterval, logger)
 		defer waitSync()
 	}
+	var sockPath string
+	if st.SyncCapable() {
+		sockPath = store.ResolveSocketPath(paths.DBPath)
+		closeSock, sockErr := st.ServeUnixSocket(sockPath)
+		if sockErr != nil {
+			logger.Warn("could not start local Unix socket for CLI sharing", slog.String("socket", sockPath), slog.Any("err", sockErr))
+			sockPath = ""
+		} else {
+			defer closeSock()
+		}
+	}
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -1615,6 +1626,7 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		slog.String("url", fmt.Sprintf("http://%s:%d", *host, actualPort)),
 		slog.String("backend", string(st.Backend)),
 		slog.Bool("turso_sync", st.SyncCapable()),
+		slog.String("unix_socket", sockPath),
 		slog.String("version", version),
 	)
 

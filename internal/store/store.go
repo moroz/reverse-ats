@@ -233,6 +233,15 @@ func Open(opts OpenOptions) (*Store, error) {
 		if hasTurso {
 			mode := strings.ToLower(strings.TrimSpace(os.Getenv("JOBHUNT_TURSO_MODE")))
 			if mode != "http" && !strings.HasPrefix(tursoURL, "http://") {
+				sockPath := ResolveSocketPath(opts.DefaultPath)
+				// Fast path: if a local jobhunt CRM is already serving this replica over its
+				// Unix socket, share its open connection (~2ms, works offline, immediately
+				// consistent with the CRM UI and its background sync).
+				if !opts.RequireLocalSync {
+					if sockStore, sockErr := openUnixSocketStore(sockPath, opts.ReadOnly); sockErr == nil {
+						return sockStore, nil
+					}
+				}
 				st, err := openTursoSync(tursoURL, token, opts.DefaultPath, opts.ReadOnly)
 				if err == nil {
 					return st, nil
@@ -241,8 +250,10 @@ func Open(opts OpenOptions) (*Store, error) {
 					if opts.RequireLocalSync {
 						return nil, fmt.Errorf("local Turso sync replica is locked by another jobhunt process (e.g. jobhunt crm, which syncs automatically): %w", err)
 					}
-					// tursogo takes an exclusive file lock while open; fall back to Turso HTTP
-					// so CLI commands keep working alongside a running `jobhunt crm`.
+					if sockStore, sockErr := openUnixSocketStore(sockPath, opts.ReadOnly); sockErr == nil {
+						return sockStore, nil
+					}
+					// Fall back to direct Turso Cloud HTTP if no local socket server is listening.
 					return openTursoHTTP(tursoURL, token, opts.ReadOnly)
 				}
 				return nil, err

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -48,8 +49,26 @@ func (d *tursoDriver) OpenConnector(dsn string) (driver.Connector, error) {
 		u.Scheme = "https"
 	case "https", "http":
 		// keep as-is
+	case "unix":
+		sockPath := u.Path
+		if sockPath == "" {
+			return nil, errors.New("unix turso URL requires a socket path")
+		}
+		tr := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				return dialer.DialContext(ctx, "unix", sockPath)
+			},
+			MaxIdleConns:    4,
+			IdleConnTimeout: 30 * time.Second,
+		}
+		return &tursoConnector{
+			baseURL: "http://unix",
+			token:   token,
+			client:  &http.Client{Transport: tr, Timeout: 30 * time.Second},
+		}, nil
 	default:
-		return nil, fmt.Errorf("unsupported turso URL scheme %q (expected libsql://, https://, or http://)", u.Scheme)
+		return nil, fmt.Errorf("unsupported turso URL scheme %q (expected libsql://, https://, http://, or unix://)", u.Scheme)
 	}
 	baseURL := strings.TrimRight(u.String(), "/")
 	return &tursoConnector{
