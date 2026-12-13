@@ -99,7 +99,7 @@ func main() {
 		AcceptRemote:           true,
 		MinSalary:              85000,
 		Currency:               "EUR",
-		EmailAliasDomain:       "pendejo.dev",
+		EmailAliasDomain:       "pendejo.example",
 		LLMProvider:            "agent",
 		StorageMode:            "sqlite",
 		Harnesses:              []setup.Harness{setup.HarnessAgy, setup.HarnessClaude},
@@ -143,7 +143,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/enron/staff-go-storage-engineer/application",
 				ATSType:   "ashby",
-				Alias:     "enron@pendejo.dev",
+				Alias:     "enron@pendejo.example",
 				SalaryAsk: "€120,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
@@ -169,7 +169,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://boards.greenhouse.io/wirecard/jobs/7182901#app",
 				ATSType:   "greenhouse",
-				Alias:     "wirecard@pendejo.dev",
+				Alias:     "wirecard@pendejo.example",
 				SalaryAsk: "€115,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_Backend.pdf",
 				Answers: map[string]string{
@@ -193,7 +193,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://careers.lehmanbrothers.example/o/senior-platform-engineer-go/c/new",
 				ATSType:   "recruitee",
-				Alias:     "lehmanbrothers@pendejo.dev",
+				Alias:     "lehmanbrothers@pendejo.example",
 				SalaryAsk: "€105,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
@@ -216,7 +216,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/theranos/senior-backend-go/application",
 				ATSType:   "ashby",
-				Alias:     "theranos@pendejo.dev",
+				Alias:     "theranos@pendejo.example",
 				SalaryAsk: "€102,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 				Answers: map[string]string{
@@ -237,7 +237,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.lever.co/ftx/7b2a9d10-4c8e/apply",
 				ATSType:   "lever",
-				Alias:     "ftx@pendejo.dev",
+				Alias:     "ftx@pendejo.example",
 				SalaryAsk: "€98,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_FullStack.pdf",
 			},
@@ -301,7 +301,7 @@ func main() {
 			App: &seedApp{
 				ApplyURL:  "https://jobs.ashbyhq.com/bearstearns/senior-systems-engineer/application",
 				ATSType:   "ashby",
-				Alias:     "bearstearns@pendejo.dev",
+				Alias:     "bearstearns@pendejo.example",
 				SalaryAsk: "€108,000 gross/yr",
 				CVVariant: "CV_Frito_Pendejo_Go_Systems.pdf",
 			},
@@ -313,7 +313,7 @@ func main() {
 			Pros: []string{"Pure Go backend & SQLite edge caching"}, Cons: []string{"US East overlap afternoon meetings"},
 			Summary: "Build edge config distribution services in Go.", Description: "WorldCom delivers feature flags and telecom config bundles globally.",
 			DaysAgo: 10, AppliedDaysAgo: 6,
-			App: &seedApp{ApplyURL: "https://boards.greenhouse.io/worldcom/jobs/449210", ATSType: "greenhouse", Alias: "worldcom@pendejo.dev", SalaryAsk: "€100,000"},
+			App: &seedApp{ApplyURL: "https://boards.greenhouse.io/worldcom/jobs/449210", ATSType: "greenhouse", Alias: "worldcom@pendejo.example", SalaryAsk: "€100,000"},
 		},
 		{
 			URL: "https://jobs.lever.co/blockbuster/senior-data-platform", Company: "Blockbuster",
@@ -322,7 +322,7 @@ func main() {
 			Pros: []string{"SQL query planning & Go"}, Cons: []string{"Long interview loop (5 stages)"},
 			Summary: "Work on federated SQL query execution in Go.", Description: "Blockbuster builds video catalog analytics for European stores.",
 			DaysAgo: 21, AppliedDaysAgo: 18, // Stale (>14d)
-			App: &seedApp{ApplyURL: "https://jobs.lever.co/blockbuster/senior-data-platform/apply", ATSType: "lever", Alias: "blockbuster@pendejo.dev", SalaryAsk: "€100,000"},
+			App: &seedApp{ApplyURL: "https://jobs.lever.co/blockbuster/senior-data-platform/apply", ATSType: "lever", Alias: "blockbuster@pendejo.example", SalaryAsk: "€100,000"},
 		},
 		{
 			URL: "https://careers.panam.example/o/staff-api-engineer", Company: "Pan Am",
@@ -331,7 +331,7 @@ func main() {
 			Pros: []string{"Travel booking domain", "Modern Go + Postgres stack"}, Cons: []string{"Slow enterprise sales cycles"},
 			Summary: "Build real-time European travel booking and fare aggregation APIs.", Description: "Pan Am connects 40+ European carriers through a single booking API.",
 			DaysAgo: 20, AppliedDaysAgo: 16, // Stale (>14d)
-			App: &seedApp{ApplyURL: "https://careers.panam.example/o/staff-api-engineer", ATSType: "recruitee", Alias: "panam@pendejo.dev", SalaryAsk: "€102,000"},
+			App: &seedApp{ApplyURL: "https://careers.panam.example/o/staff-api-engineer", ATSType: "recruitee", Alias: "panam@pendejo.example", SalaryAsk: "€102,000"},
 		},
 		{
 			URL: "https://jobs.ashbyhq.com/juicero/senior-software-engineer", Company: "Juicero",
@@ -547,55 +547,55 @@ func main() {
 	emails := []seedEmail{
 		{
 			Company: "Enron", Label: "next_step", Confidence: "high",
-			Evidence: "matched alias enron@pendejo.dev + interview scheduling keywords",
+			Evidence: "matched alias enron@pendejo.example + interview scheduling keywords",
 			DaysAgo:  1, Archived: false, State: "open",
 			From: "elena.voss@enron.example", FromName: "Elena Voss (Enron Recruiting)",
-			To: "enron@pendejo.dev",
+			To: "enron@pendejo.example",
 			Subject: "Invitation: Technical Deep-Dive — Staff Go Storage Engineer at Enron",
 			Body: "Hi Frito,\n\nThanks again for a great initial chat yesterday. The storage team loved hearing about your local-first SQLite sync and WAL replication work.\n\nWe would love to invite you to a 60-minute technical deep-dive with Bram (Principal Storage Engineer) and Jonas (CTO) this Thursday at 14:00 CET. No whiteboard trivia — we'll walk through a real compaction & crash-recovery design problem together.\n\nPlease reply to confirm whether Thursday 14:00 CET works for you, and we will send over the calendar invite.\n\nBest,\nElena Voss\nTalent Partner, Enron (Amsterdam)",
 		},
 		{
 			Company: "Bear Stearns", Label: "unknown", Confidence: "low",
-			Evidence: "matched alias bearstearns@pendejo.dev — follow-up question from hiring manager",
+			Evidence: "matched alias bearstearns@pendejo.example — follow-up question from hiring manager",
 			DaysAgo:  2, Archived: false, State: "open",
 			From: "pieter@bearstearns.example", FromName: "Pieter de Vries (Bear Stearns)",
-			To: "bearstearns@pendejo.dev",
+			To: "bearstearns@pendejo.example",
 			Subject: "Quick question on your Bear Stearns application",
 			Body: "Hi Frito,\n\nThanks for applying to our Senior Distributed Systems Engineer role. Before we schedule an intro call, could you share whether you're open to occasional visits to our Amsterdam office (roughly once a month when testing hardware gateways)?\n\nLooking forward to hearing from you,\nPieter",
 		},
 		{
 			Company: "WorldCom", Label: "received", Confidence: "high",
-			Evidence: "matched alias worldcom@pendejo.dev + confirmation regex (auto-archived)",
+			Evidence: "matched alias worldcom@pendejo.example + confirmation regex (auto-archived)",
 			DaysAgo:  6, Archived: true, State: "handled",
 			From: "no-reply@greenhouse.io", FromName: "WorldCom Hiring",
-			To: "worldcom@pendejo.dev",
+			To: "worldcom@pendejo.example",
 			Subject: "Thank you for applying to WorldCom",
 			Body: "Hi Frito,\n\nWe have received your application for the Senior Backend Engineer (Go) position at WorldCom. Our engineering hiring team reviews every application directly and will follow up within 5 business days.\n\nBest regards,\nWorldCom Team",
 		},
 		{
 			Company: "Wirecard", Label: "received", Confidence: "high",
-			Evidence: "matched alias wirecard@pendejo.dev + confirmation regex (auto-archived)",
+			Evidence: "matched alias wirecard@pendejo.example + confirmation regex (auto-archived)",
 			DaysAgo:  12, Archived: true, State: "handled",
 			From: "careers@wirecard.example", FromName: "Wirecard Careers",
-			To: "wirecard@pendejo.dev",
+			To: "wirecard@pendejo.example",
 			Subject: "Application received — Principal Backend Engineer (Payments Ledger)",
 			Body: "Hello Frito,\n\nThank you for applying to Wirecard. Your application for Principal Backend Engineer (Payments Ledger) is in review.\n\nKind regards,\nWirecard Talent Team",
 		},
 		{
 			Company: "Quibi", Label: "rejected", Confidence: "high",
-			Evidence: "matched alias quibi@pendejo.dev + rejection regex (auto-archived)",
+			Evidence: "matched alias quibi@pendejo.example + rejection regex (auto-archived)",
 			DaysAgo:  5, Archived: true, State: "handled",
 			From: "talent@quibi.example", FromName: "Quibi Recruiting",
-			To: "quibi@pendejo.dev",
+			To: "quibi@pendejo.example",
 			Subject: "Update on your application to Quibi",
 			Body: "Hi Frito,\n\nThank you for taking the time to apply for the Senior Full-Stack Engineer role at Quibi. After carefully reviewing your background, we have decided not to move forward at this stage as we are prioritizing candidates with deeper React Native experience.\n\nWe wish you all the best in your search.\n\nBest,\nQuibi Team",
 		},
 		{
 			Company: "Nortel", Label: "rejected", Confidence: "high",
-			Evidence: "matched alias nortel@pendejo.dev + rejection regex (auto-archived)",
+			Evidence: "matched alias nortel@pendejo.example + rejection regex (auto-archived)",
 			DaysAgo:  8, Archived: true, State: "handled",
 			From: "no-reply@nortel.example", FromName: "Nortel Hiring",
-			To: "nortel@pendejo.dev",
+			To: "nortel@pendejo.example",
 			Subject: "Your application for Staff Developer Experience Engineer",
 			Body: "Hi Frito,\n\nUnfortunately we have put this role on hold for Q1 while we finalize our platform roadmap, so we will not be moving forward right now. Thank you for your interest in Nortel.\n\nRegards,\nNortel Recruiting",
 		},
