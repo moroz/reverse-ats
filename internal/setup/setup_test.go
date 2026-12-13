@@ -152,6 +152,12 @@ func TestApplyFullWorkspaceAndStrictTOML(t *testing.T) {
 
 func TestWizardModelFullFlow(t *testing.T) {
 	m := NewWizardModel("./demo-search")
+	// Verify personal profile fields start blank rather than pre-filled.
+	for _, f := range m.profileFields {
+		if f.kind == fieldText && f.value != "" {
+			t.Fatalf("expected blank initial value for profile field %q, got %q", f.label, f.value)
+		}
+	}
 	// Force deterministic initial harness state regardless of host PATH.
 	m.harnessSelected = map[Harness]bool{HarnessAgy: true, HarnessClaude: false, HarnessCodex: false}
 

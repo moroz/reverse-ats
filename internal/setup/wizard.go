@@ -159,34 +159,31 @@ func NewWizardModel(defaultDir string) WizardModel {
 				label:       "Your name (optional)",
 				hint:        "Used for CV filename prefix and gitignored config/applicant-profile.toml.",
 				kind:        fieldText,
-				placeholder: "Jane Doe",
+				placeholder: "Your Name",
 			},
 			{
 				label:       "Target role summary",
-				hint:        "Feeds deterministic prefiltering and LLM triage scoring.",
+				hint:        "Used by prefiltering and LLM triage scoring (edit config/profile.toml anytime).",
 				kind:        fieldText,
-				value:       "Senior Software Engineer — Go, TypeScript, and Postgres",
-				placeholder: "Senior Backend Engineer (Go / Postgres)",
+				placeholder: "e.g. Senior Backend Engineer — Python, Go, Postgres",
 			},
 			{
-				label:       "Preferred cities (comma-separated)",
-				hint:        "Used for hybrid/local matching alongside remote roles.",
+				label:       "Preferred cities (comma-separated, optional)",
+				hint:        "Leave blank for remote-only.",
 				kind:        fieldText,
-				value:       "Amsterdam",
-				placeholder: "Amsterdam, Berlin, London",
+				placeholder: "e.g. Berlin, London",
 			},
 			{
-				label:       "Minimum yearly salary & currency",
-				hint:        "Format: `<amount> <CURRENCY>`, e.g. `85000 EUR` or `120000 USD`.",
+				label:       "Minimum yearly salary & currency (optional)",
+				hint:        "Format: `<amount> <CURRENCY>`, e.g. `100000 USD` or `80000 EUR`. Leave blank to skip.",
 				kind:        fieldText,
-				value:       "80000 EUR",
-				placeholder: "80000 EUR",
+				placeholder: "e.g. 90000 USD",
 			},
 			{
 				label:       "Per-company email alias domain (optional)",
-				hint:        "Enables company@yourdomain.dev matching in `jobhunt inbox` and `jobhunt apply`.",
+				hint:        "Enables company@yourdomain.tld matching in `jobhunt inbox` and `jobhunt apply`.",
 				kind:        fieldText,
-				placeholder: "example.dev (leave blank to skip)",
+				placeholder: "e.g. example.dev (leave blank to skip)",
 			},
 			{
 				label:   "Accept remote roles",
@@ -526,9 +523,21 @@ func (m WizardModel) View() string {
 		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Directory:  "), absDir))
 		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Git repo:   "), yesNo(opts.InitGit)))
 		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Harnesses:  "), strings.Join(hNames, ", ")))
-		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Summary:    "), opts.RoleSummary))
-		body.WriteString(fmt.Sprintf("%s  %s (remote=%t)\n", styleLabel.Render("Location:   "), strings.Join(opts.Cities, ", "), opts.AcceptRemote))
-		body.WriteString(fmt.Sprintf("%s  %d %s\n", styleLabel.Render("Salary min: "), opts.MinSalary, opts.Currency))
+		summaryDisplay := opts.RoleSummary
+		if summaryDisplay == "" {
+			summaryDisplay = "(edit config/profile.toml)"
+		}
+		citiesDisplay := strings.Join(opts.Cities, ", ")
+		if citiesDisplay == "" {
+			citiesDisplay = "remote only"
+		}
+		salaryDisplay := "not set"
+		if opts.MinSalary > 0 {
+			salaryDisplay = fmt.Sprintf("%d %s", opts.MinSalary, opts.Currency)
+		}
+		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Summary:    "), summaryDisplay))
+		body.WriteString(fmt.Sprintf("%s  %s (remote=%t)\n", styleLabel.Render("Location:   "), citiesDisplay, opts.AcceptRemote))
+		body.WriteString(fmt.Sprintf("%s  %s\n", styleLabel.Render("Salary min: "), salaryDisplay))
 		if opts.EmailAliasDomain != "" {
 			body.WriteString(fmt.Sprintf("%s  * @%s\n", styleLabel.Render("Email alias:"), opts.EmailAliasDomain))
 		}
@@ -683,16 +692,13 @@ func splitCSV(s string) []string {
 			out = append(out, p)
 		}
 	}
-	if len(out) == 0 {
-		return []string{"Amsterdam"}
-	}
 	return out
 }
 
 func parseSalaryCurrency(s string) (int, string) {
 	fields := strings.Fields(strings.TrimSpace(s))
 	if len(fields) == 0 {
-		return 80000, "EUR"
+		return 0, ""
 	}
 	digits := strings.Map(func(r rune) rune {
 		if r >= '0' && r <= '9' {
@@ -702,9 +708,9 @@ func parseSalaryCurrency(s string) (int, string) {
 	}, fields[0])
 	amount, err := strconv.Atoi(digits)
 	if err != nil || amount <= 0 {
-		amount = 80000
+		return 0, ""
 	}
-	currency := "EUR"
+	currency := "USD"
 	if len(fields) >= 2 && len(fields[1]) == 3 {
 		currency = strings.ToUpper(fields[1])
 	}

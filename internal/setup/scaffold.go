@@ -91,16 +91,11 @@ type Options struct {
 	Minimal                bool // preserves legacy non-interactive `jobhunt init` file set
 }
 
-// DefaultOptions returns sensible defaults for a new agentic job-search repository.
+// DefaultOptions returns neutral defaults for a new agentic job-search repository.
 func DefaultOptions(dir string) Options {
 	return Options{
 		Dir:                    dir,
-		CandidateName:          "",
-		RoleSummary:            "Senior Software Engineer — Go, TypeScript, and Postgres",
-		Cities:                 []string{"Amsterdam"},
 		AcceptRemote:           true,
-		MinSalary:              80000,
-		Currency:               "EUR",
 		LLMProvider:            "harness",
 		StorageMode:            "sqlite",
 		Harnesses:              []Harness{HarnessAgy, HarnessClaude},
@@ -380,35 +375,29 @@ func cvPrefixFromName(name string) string {
 func renderProfileTOML(opts Options) []byte {
 	summary := strings.TrimSpace(opts.RoleSummary)
 	if summary == "" {
-		summary = "Senior full-stack developer. Strongest in Go, TypeScript, and Postgres."
+		summary = "Describe your experience, primary tech stack, and what kind of role you want."
 	}
 	currency := strings.ToUpper(strings.TrimSpace(opts.Currency))
 	if currency == "" {
-		currency = "EUR"
+		currency = "USD"
 	}
 	minSal := opts.MinSalary
-	if minSal <= 0 {
-		minSal = 75000
-	}
 	cities := opts.Cities
-	if len(cities) == 0 {
-		cities = []string{"Amsterdam"}
-	}
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "# Who you are and what you want. Used by `jobhunt prefilter` (hard rules) and `jobhunt triage` (LLM rubric).\n")
 	fmt.Fprintf(&buf, "# Be honest and specific: triage quality depends directly on this file.\n\n")
 	fmt.Fprintf(&buf, "summary = %s\n", tomlQuote(summary))
 	fmt.Fprintf(&buf, "cvPath = \"config/cv.md\" # optional plain-text/markdown CV for extra triage context\n")
 	fmt.Fprintf(&buf, "cvNamePrefix = %s\n\n", tomlQuote(cvPrefixFromName(opts.CandidateName)))
-	fmt.Fprintf(&buf, "targetTitles = [\"Senior Software Engineer\", \"Senior Backend Engineer\", \"Senior Full Stack Engineer\", \"Staff Engineer\"]\n\n")
+	fmt.Fprintf(&buf, "targetTitles = [\"Software Engineer\", \"Senior Software Engineer\"]\n\n")
 	fmt.Fprintf(&buf, "# Hard rules (prefilter). Matched on whole words in the normalised title.\n")
 	fmt.Fprintf(&buf, "requireTitleKeywords = [\"engineer\", \"developer\", \"lead\", \"architect\", \"programmer\"]\n")
-	fmt.Fprintf(&buf, "excludeTitleKeywords = [\"junior\", \"intern\", \"internship\", \"trainee\", \"graduate\", \"sales\", \"recruiter\"]\n")
+	fmt.Fprintf(&buf, "excludeTitleKeywords = [\"intern\", \"internship\", \"trainee\", \"sales\", \"recruiter\"]\n")
 	fmt.Fprintf(&buf, "excludeCompanies = [] # add your current employer here\n\n")
 	fmt.Fprintf(&buf, "# Soft preferences (triage rubric).\n")
-	fmt.Fprintf(&buf, "mustHave = [\"senior or staff level scope\"]\n")
-	fmt.Fprintf(&buf, "niceToHave = [\"product company\", \"strong engineering culture\"]\n")
-	fmt.Fprintf(&buf, "dealbreakers = [\"unpaid take-home over 4 hours\"]\n\n")
+	fmt.Fprintf(&buf, "mustHave = []\n")
+	fmt.Fprintf(&buf, "niceToHave = []\n")
+	fmt.Fprintf(&buf, "dealbreakers = []\n\n")
 	fmt.Fprintf(&buf, "maxPostingAgeDays = 45\n")
 	fmt.Fprintf(&buf, "autoSkipBelow = 35\n")
 	fmt.Fprintf(&buf, "shortlistSize = 20\n\n")
@@ -417,15 +406,15 @@ func renderProfileTOML(opts Options) []byte {
 	fmt.Fprintf(&buf, "cities = %s\n", tomlStringArray(cities))
 	fmt.Fprintf(&buf, "onsiteCities = []\n")
 	fmt.Fprintf(&buf, "acceptRemote = %t\n", opts.AcceptRemote)
-	fmt.Fprintf(&buf, "acceptHybrid = true\n")
+	fmt.Fprintf(&buf, "acceptHybrid = %t\n", len(cities) > 0)
 	fmt.Fprintf(&buf, "acceptOnsite = false\n")
-	fmt.Fprintf(&buf, "excludeLocationKeywords = [\"united states only\", \"us only\"]\n\n")
+	fmt.Fprintf(&buf, "excludeLocationKeywords = []\n\n")
 	fmt.Fprintf(&buf, "[salary]\n")
 	fmt.Fprintf(&buf, "minYearly = %d\n", minSal)
 	fmt.Fprintf(&buf, "currency = %s\n", tomlQuote(currency))
-	fmt.Fprintf(&buf, "rejectIfBelow = true\n\n")
+	fmt.Fprintf(&buf, "rejectIfBelow = %t\n\n", minSal > 0)
 	fmt.Fprintf(&buf, "[languages]\n")
-	fmt.Fprintf(&buf, "rejectIfRequired = [] # e.g. [\"dutch\"] or [\"german\"]\n")
+	fmt.Fprintf(&buf, "rejectIfRequired = [] # e.g. [\"german\", \"french\"]\n")
 	return buf.Bytes()
 }
 
@@ -504,29 +493,24 @@ func renderInboxTOML(opts Options) []byte {
 
 func renderApplicantProfileTOML(opts Options) []byte {
 	name := strings.TrimSpace(opts.CandidateName)
-	first, last := "Jane", "Doe"
+	first, last := "", ""
 	if parts := strings.Fields(name); len(parts) >= 2 {
 		first = parts[0]
 		last = strings.Join(parts[1:], " ")
 	} else if len(parts) == 1 {
 		first = parts[0]
-		last = ""
 	}
 	full := strings.TrimSpace(first + " " + last)
-	city := "Amsterdam"
-	if len(opts.Cities) > 0 && strings.TrimSpace(opts.Cities[0]) != "" {
+	city := ""
+	if len(opts.Cities) > 0 {
 		city = strings.TrimSpace(opts.Cities[0])
 	}
 	emailMode := "static"
 	emailDomain := strings.TrimSpace(opts.EmailAliasDomain)
-	email := "you@example.com"
+	email := ""
 	if emailDomain != "" {
 		emailMode = "per-company"
 		email = "jobs@" + emailDomain
-	}
-	minSal := opts.MinSalary
-	if minSal <= 0 {
-		minSal = 80000
 	}
 
 	var buf bytes.Buffer
@@ -541,23 +525,21 @@ func renderApplicantProfileTOML(opts Options) []byte {
 		fmt.Fprintf(&buf, "emailDomain = %s\n", tomlQuote(emailDomain))
 	}
 	fmt.Fprintf(&buf, "emailMode = %s # per-company | static\n", tomlQuote(emailMode))
-	fmt.Fprintf(&buf, "phone = \"+31 6 0000 0000\"\n")
+	fmt.Fprintf(&buf, "phone = \"\"\n")
 	fmt.Fprintf(&buf, "city = %s\n", tomlQuote(city))
-	fmt.Fprintf(&buf, "country = \"Netherlands\"\n")
+	fmt.Fprintf(&buf, "country = \"\"\n")
 	fmt.Fprintf(&buf, "locationDisplay = %s\n", tomlQuote(city))
-	fmt.Fprintf(&buf, "timezone = \"Europe/Amsterdam\"\n")
+	fmt.Fprintf(&buf, "timezone = \"\"\n")
 	fmt.Fprintf(&buf, "cvPath = \"cv/cv-generic.pdf\"\n")
-	fmt.Fprintf(&buf, "github = \"https://github.com/your-handle\"\n")
-	fmt.Fprintf(&buf, "linkedin = \"https://www.linkedin.com/in/your-handle/\"\n")
-	fmt.Fprintf(&buf, "website = \"https://example.com\"\n")
-	fmt.Fprintf(&buf, "noticePeriod = \"1 month\"\n")
+	fmt.Fprintf(&buf, "github = \"\"\n")
+	fmt.Fprintf(&buf, "linkedin = \"\"\n")
+	fmt.Fprintf(&buf, "website = \"\"\n")
+	fmt.Fprintf(&buf, "noticePeriod = \"\"\n")
 	fmt.Fprintf(&buf, "languages = [\"English\"]\n")
-	fmt.Fprintf(&buf, "englishProficiency = \"Fluent\"\n")
-	fmt.Fprintf(&buf, "salaryFloorEurYear = %d\n\n", minSal)
-	fmt.Fprintf(&buf, "[salaryTierAnnualEur]\n")
-	fmt.Fprintf(&buf, "high = %d\n", minSal+20000)
-	fmt.Fprintf(&buf, "mid = %d\n", minSal+10000)
-	fmt.Fprintf(&buf, "nl = %d\n", minSal)
+	fmt.Fprintf(&buf, "englishProficiency = \"\"\n")
+	if opts.MinSalary > 0 && strings.EqualFold(strings.TrimSpace(opts.Currency), "EUR") {
+		fmt.Fprintf(&buf, "salaryFloorEurYear = %d\n", opts.MinSalary)
+	}
 	return buf.Bytes()
 }
 
