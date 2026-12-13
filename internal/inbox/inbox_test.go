@@ -21,21 +21,22 @@ import (
 	"github.com/moroz/reverse-ats/internal/ingest"
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
+	"github.com/moroz/reverse-ats/internal/secrets"
 	"github.com/moroz/reverse-ats/internal/store"
 )
 
 func setCleanInboxEnv(t *testing.T, vars map[string]string) {
 	t.Helper()
+	secrets.MockInit()
 	keys := []string{
-		"IMAP_HOST", "IMAP_PORT", "IMAP_TLS", "IMAP_USER", "IMAP_PASSWORD", "IMAP_MAILBOXES",
+		"IMAP_HOST", "IMAP_PORT", "IMAP_TLS", "IMAP_USER", "IMAP_PASSWORD", "IMAP_PASS", "IMAP_MAILBOXES",
 		"FASTMAIL_API_TOKEN", "JMAP_TOKEN", "JMAP_SESSION_URL", "JMAP_MAILBOXES",
-		"INBOX_PROVIDER", "INBOX_ALIAS_DOMAIN", "INBOX_PLUS_ADDRESS", "JOBHUNT_SECRETS",
+		"INBOX_PROVIDER", "INBOX_ALIAS_DOMAIN", "INBOX_PLUS_ADDRESS",
 		"JOBHUNT_SECRET_KEY_BASE", "SECRET_KEY_BASE",
 	}
 	for _, k := range keys {
 		t.Setenv(k, "")
 	}
-	t.Setenv("JOBHUNT_SECRETS", "/nonexistent")
 	for k, v := range vars {
 		t.Setenv(k, v)
 	}

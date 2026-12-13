@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 func TestTursoHranaHTTPDriver(t *testing.T) {
@@ -110,5 +112,34 @@ func TestTursoHranaHTTPDriver(t *testing.T) {
 	}
 	if len(executed) < 3 || executed[0] != "BEGIN IMMEDIATE" || executed[len(executed)-1] != "COMMIT" {
 		t.Fatalf("unexpected executed SQL sequence: %v", executed)
+	}
+}
+
+func TestResolveTursoConfigFromKeyringAndEnvPrecedence(t *testing.T) {
+	secrets.MockInit()
+	t.Setenv("JOBHUNT_NO_KEYRING", "")
+	t.Setenv("TURSO_DATABASE_URL", "")
+	t.Setenv("TURSO_AUTH_TOKEN", "")
+	t.Setenv("JOBHUNT_TURSO_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	if err := secrets.Set("TURSO_DATABASE_URL", "libsql://keyring-db.turso.io"); err != nil {
+		t.Fatal(err)
+	}
+	if err := secrets.Set("TURSO_AUTH_TOKEN", "keyring-jwt-token"); err != nil {
+		t.Fatal(err)
+	}
+
+	u, tok, ok, err := resolveTursoConfig()
+	if err != nil || !ok || u != "libsql://keyring-db.turso.io" || tok != "keyring-jwt-token" {
+		t.Fatalf("expected Turso config from keyring, got u=%q tok=%q ok=%t err=%v", u, tok, ok, err)
+	}
+
+	// Process env takes precedence over keyring.
+	t.Setenv("TURSO_DATABASE_URL", "libsql://env-db.turso.io")
+	t.Setenv("TURSO_AUTH_TOKEN", "env-jwt-token")
+	u, tok, ok, err = resolveTursoConfig()
+	if err != nil || !ok || u != "libsql://env-db.turso.io" || tok != "env-jwt-token" {
+		t.Fatalf("expected env precedence over keyring, got u=%q tok=%q ok=%t err=%v", u, tok, ok, err)
 	}
 }

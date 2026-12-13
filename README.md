@@ -27,7 +27,8 @@ my-job-search/ (your private Git repo, created by the setup wizard)
   ├── cv/                         # canonical CV source (Typst/LaTeX/Markdown); PDFs gitignored
   └── data/                       # gitignored SQLite DB / Turso replica / Unix socket
 
-~/.config/jobhunt/secrets.env     # chmod 600, OUTSIDE your repo, never read by agents
+OS keyring (service "jobhunt")    # credentials & encryption key (`jobhunt secrets set|generate-key`)
+                                  # or inject via `mise` age-encrypted environment variables
 ```
 
 ## Highlights
@@ -91,7 +92,11 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 
 ### Setup & Pipeline
 - `jobhunt init [dir] [--yes] [--harness agy,claude,codex] [--storage sqlite|turso] [--no-git] [--no-mise]` — launches the Bubble Tea setup wizard on a TTY (or scaffolds non-interactively with `--yes`) to create a separate personal job-search Git repository.
-- `jobhunt doctor [--json]` — checks Git, `mise`, Playwright/Chromium, harness CLIs (`agy`/`claude`/`codex`), TOML config validity, and `~/.config/jobhunt/secrets.env` permissions (without reading secret values).
+- `jobhunt doctor [--json]` — checks Git, `mise`, Playwright/Chromium, harness CLIs (`agy`/`claude`/`codex`), TOML config validity, OS keyring availability, and configured secret sources (without ever printing secret values).
+- `jobhunt secrets [status|list] [--json]` — lists known & configured secret keys and their source (`env`, `keyring`, `unset`), never values.
+- `jobhunt secrets set <KEY>` — prompts securely without echo on a TTY (or reads a single line from stdin) and stores the secret in your OS keyring (Linux Secret Service / GNOME Keyring / KWallet, macOS Keychain, Windows Credential Manager via `zalando/go-keyring`).
+- `jobhunt secrets delete <KEY>` (alias `unset`) — removes a secret from your OS keyring.
+- `jobhunt secrets generate-key [--force]` (alias `init-key`) — generates a random 32-byte base64url `JOBHUNT_SECRET_KEY_BASE` directly into your OS keyring without printing it.
 - `jobhunt run [--limit N] [--no-mark]` — runs `ingest → prefilter → triage → shortlist`.
 - `jobhunt scrape [--source S] [--no-ingest]` — collects postings into `data/raw/*.jsonl` and ingests them. `S` is `all` (default), `ats`, `careers`, or one source type such as `greenhouse`.
 - `jobhunt sources [list|add|import|enable|disable|remove]` — manages scraped boards in the tracker DB (`ashby`, `careers-page`, `greenhouse`, `lever`, `recruitee`, `smartrecruiters`, `workable`).
@@ -115,15 +120,28 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 - `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--backfill] [--dry-run] [--llm-verify] [--json]`
   - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` or `plusAddress` is configured).
   - Stage 2 fetches Subject/Date/Message-ID for Stage-1 hits only; Stage 3 fetches up to 150 KB of body text for plausible application mail and classifies locally with EN/NL rules.
-  - When `JOBHUNT_SECRET_KEY_BASE` is set in `~/.config/jobhunt/secrets.env`, matched emails are gzip-compressed and encrypted per-row with BLAKE3 key derivation + ChaCha20-Poly1305 AEAD, decryptable on demand in the local CRM UI.
+  - When `JOBHUNT_SECRET_KEY_BASE` is stored in your OS keyring (`jobhunt secrets generate-key`) or set in your environment, matched emails are gzip-compressed and encrypted per-row with BLAKE3 key derivation + ChaCha20-Poly1305 AEAD, decryptable on demand in the local CRM UI.
 - `jobhunt inbox list` / `inbox reclassify` / `inbox export` / `inbox import` — metadata listing, local regex reclassification, and strictly alias-gated agent review.
+
+## Secrets & Credentials
+
+`jobhunt` resolves secrets in strict order and never stores plaintext secret files on disk:
+
+1. **Process environment variables** — ideal for [`mise`](https://mise.jdx.dev/) age-encrypted env vars, CI, or explicit shell env (always takes precedence).
+2. **OS Keyring** (`zalando/go-keyring`, service `"jobhunt"`) — Linux Secret Service (GNOME Keyring / KWallet), macOS Keychain, and Windows Credential Manager (`CGO_ENABLED=0` across all platforms).
+
+```sh
+jobhunt secrets generate-key            # generate 256-bit JOBHUNT_SECRET_KEY_BASE into OS keyring
+jobhunt secrets set FASTMAIL_API_TOKEN  # prompt without echo (or pipe via stdin)
+jobhunt secrets status                  # show key sources (env / keyring / unset) — never values
+```
 
 ## Database configuration
 
 By default, `jobhunt` uses local SQLite at `$JOBHUNT_HOME/data/jobhunt.db` (defaulting `JOBHUNT_HOME` to the current working directory).
 
 - **Override local SQLite path:** `JOBHUNT_DB=/path/to/jobhunt.db`
-- **Use Turso / libSQL with local-first sync:** set `TURSO_DATABASE_URL` (`libsql://...`) and `TURSO_AUTH_TOKEN` in `~/.config/jobhunt/secrets.env` (or `~/.config/jobhunt/turso.json`). `jobhunt` maintains a local `tursogo` replica at `data/turso-sync.db` and syncs automatically. Set `JOBHUNT_TURSO_MODE=http` to bypass the local replica and talk directly over Hrana v2 HTTP.
+- **Use Turso / libSQL with local-first sync:** store `TURSO_DATABASE_URL` (`libsql://...`) and `TURSO_AUTH_TOKEN` in your OS keyring (`jobhunt secrets set TURSO_DATABASE_URL`, `jobhunt secrets set TURSO_AUTH_TOKEN`) or inject them via `mise`/environment variables (or `~/.config/jobhunt/turso.json`). `jobhunt` maintains a local `tursogo` replica at `data/turso-sync.db` and syncs automatically. Set `JOBHUNT_TURSO_MODE=http` to bypass the local replica and talk directly over Hrana v2 HTTP.
 
 ## Building from source
 

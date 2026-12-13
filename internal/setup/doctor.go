@@ -5,10 +5,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 // CheckStatus represents the state of a single doctor check.
@@ -36,7 +36,7 @@ type DoctorReport struct {
 }
 
 // RunDoctor inspects the workspace configs, git repository, mise, Playwright/Chromium,
-// installed AI harnesses, and secrets file permissions (without reading secret values).
+// installed AI harnesses, OS keyring availability, and secret sources (without ever printing secret values).
 func RunDoctor(paths config.Paths, expectedHarnesses []Harness) DoctorReport {
 	rep := DoctorReport{Workspace: paths.Home}
 
@@ -223,33 +223,45 @@ func RunDoctor(paths config.Paths, expectedHarnesses []Harness) DoctorReport {
 	checkConfig("inbox", false, func() error { _, err := config.LoadInbox(paths); return err })
 	checkConfig("applicant-profile", false, func() error { _, err := config.LoadApplicantProfile(paths); return err })
 
-	// 6. Secrets file existence & permissions (NEVER reads file contents).
-	secretsPath := config.SecretsPath()
-	if info, err := os.Stat(secretsPath); err == nil {
-		mode := info.Mode().Perm()
-		if runtime.GOOS != "windows" && mode&0o077 != 0 {
-			rep.Checks = append(rep.Checks, CheckResult{
-				Category: "security",
-				Name:     "Secrets file",
-				Status:   StatusWarn,
-				Detail:   fmt.Sprintf("%s has loose permissions (%04o)", secretsPath, mode),
-				Hint:     fmt.Sprintf("chmod 600 %s", secretsPath),
-			})
-		} else {
-			rep.Checks = append(rep.Checks, CheckResult{
-				Category: "security",
-				Name:     "Secrets file",
-				Status:   StatusOK,
-				Detail:   fmt.Sprintf("%s (%04o)", secretsPath, mode),
-			})
-		}
+	// 6. OS keyring availability & configured secret sources (NEVER prints values).
+	if ok, probeErr := secrets.ProbeKeyring(); ok {
+		rep.Checks = append(rep.Checks, CheckResult{
+			Category: "security",
+			Name:     "OS keyring",
+			Status:   StatusOK,
+			Detail:   fmt.Sprintf("OK (OS keyring, service: %s)", secrets.ServiceName),
+		})
 	} else {
 		rep.Checks = append(rep.Checks, CheckResult{
 			Category: "security",
-			Name:     "Secrets file",
+			Name:     "OS keyring",
 			Status:   StatusWarn,
-			Detail:   fmt.Sprintf("%s not created yet", secretsPath),
-			Hint:     "Run `jobhunt init` to create a chmod 600 secrets template",
+			Detail:   fmt.Sprintf("unavailable (%v); falling back to env vars (e.g. mise)", probeErr),
+			Hint:     "Unlock/start your OS keyring service or inject secrets via mise age-encrypted env vars",
+		})
+	}
+
+	statuses := secrets.ListStatus(config.ConfiguredSecretKeys(paths))
+	var configured []string
+	for _, st := range statuses {
+		if st.Set {
+			configured = append(configured, fmt.Sprintf("%s (%s)", st.Key, st.Source))
+		}
+	}
+	if len(configured) > 0 {
+		rep.Checks = append(rep.Checks, CheckResult{
+			Category: "security",
+			Name:     "Secrets",
+			Status:   StatusOK,
+			Detail:   fmt.Sprintf("%d configured: %s", len(configured), strings.Join(configured, ", ")),
+		})
+	} else {
+		rep.Checks = append(rep.Checks, CheckResult{
+			Category: "security",
+			Name:     "Secrets",
+			Status:   StatusOK,
+			Detail:   "none configured yet (local SQLite + harness/agent triage need no secrets)",
+			Hint:     "Use `jobhunt secrets set <KEY>` or `jobhunt secrets generate-key` when needed",
 		})
 	}
 

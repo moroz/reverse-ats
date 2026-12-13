@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 // ResolveHarness picks a concrete harness binary ("claude", "agy", or "codex")
@@ -119,7 +120,6 @@ func CompleteWithOptions(ctx context.Context, cfg config.LLMConfig, system, user
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	secrets := config.LoadSecrets()
 	client := &http.Client{Timeout: timeout}
 	maxTokens := opts.MaxTokens
 	if maxTokens <= 0 {
@@ -132,9 +132,9 @@ func CompleteWithOptions(ctx context.Context, cfg config.LLMConfig, system, user
 		if keyEnv == "" {
 			keyEnv = "ANTHROPIC_API_KEY"
 		}
-		key := config.Secret(keyEnv, secrets)
+		key := secrets.Get(keyEnv)
 		if key == "" {
-			return "", fmt.Errorf("no API key: set %s in env or ~/.config/jobhunt/secrets.env", keyEnv)
+			return "", fmt.Errorf("no API key: run 'jobhunt secrets set %s' (OS keyring) or set %s in your environment", keyEnv, keyEnv)
 		}
 		baseURL := strings.TrimRight(cfg.BaseURL, "/")
 		if baseURL == "" {
@@ -189,14 +189,14 @@ func CompleteWithOptions(ctx context.Context, cfg config.LLMConfig, system, user
 		if keyEnv == "" {
 			keyEnv = "OPENAI_API_KEY"
 		}
-		key := config.Secret(keyEnv, secrets)
+		key := secrets.Get(keyEnv)
 		baseURL := strings.TrimRight(cfg.BaseURL, "/")
 		if baseURL == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
 		isLocal := strings.Contains(baseURL, "localhost") || strings.Contains(baseURL, "127.0.0.1")
 		if key == "" && !isLocal {
-			return "", fmt.Errorf("no API key: set %s in env or ~/.config/jobhunt/secrets.env", keyEnv)
+			return "", fmt.Errorf("no API key: run 'jobhunt secrets set %s' (OS keyring) or set %s in your environment", keyEnv, keyEnv)
 		}
 		modelName := cfg.Model
 		if modelName == "" {

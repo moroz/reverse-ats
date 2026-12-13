@@ -1,5 +1,5 @@
 # Which model scores postings (and, only with --llm-verify, ambiguous matched emails).
-# Pick ONE provider block. API keys go in ~/.config/jobhunt/secrets.env, never here.
+# Pick ONE provider block. API keys belong in your OS keyring (`jobhunt secrets set ...`) or env vars, never here.
 
 provider = "anthropic"
 model = "claude-sonnet-4-5"

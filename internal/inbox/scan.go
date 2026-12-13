@@ -18,6 +18,7 @@ import (
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
+	"github.com/moroz/reverse-ats/internal/secrets"
 	"github.com/moroz/reverse-ats/internal/store"
 	"github.com/moroz/reverse-ats/internal/triage"
 )
@@ -191,42 +192,42 @@ func llmVerify(ctx context.Context, cfg config.LLMConfig, company, subject, body
 	}
 }
 
-func resolveAliasDomains(opts ScanOptions, secrets map[string]string) []string {
+func resolveAliasDomains(opts ScanOptions) []string {
 	var all []string
 	if opts.AliasDomain != "" {
 		all = append(all, opts.AliasDomain)
 	}
 	all = append(all, opts.AliasDomains...)
-	if envRaw := config.Secret("INBOX_ALIAS_DOMAIN", secrets); envRaw != "" {
+	if envRaw := secrets.Get("INBOX_ALIAS_DOMAIN"); envRaw != "" {
 		all = append(all, strings.Split(envRaw, ",")...)
 	}
 	return NormalizeAliasDomains(all)
 }
 
-func resolvePlusAddresses(opts ScanOptions, secrets map[string]string) []string {
+func resolvePlusAddresses(opts ScanOptions) []string {
 	var all []string
 	if opts.PlusAddress != "" {
 		all = append(all, opts.PlusAddress)
 	}
 	all = append(all, opts.PlusAddresses...)
-	if envRaw := config.Secret("INBOX_PLUS_ADDRESS", secrets); envRaw != "" {
+	if envRaw := secrets.Get("INBOX_PLUS_ADDRESS"); envRaw != "" {
 		all = append(all, strings.Split(envRaw, ",")...)
 	}
 	return NormalizePlusAddresses(all)
 }
 
-func resolveMailboxes(opts ScanOptions, provider string, secrets map[string]string) []string {
+func resolveMailboxes(opts ScanOptions, provider string) []string {
 	if len(opts.Mailboxes) > 0 {
 		return opts.Mailboxes
 	}
 	var envRaw string
 	if provider == "jmap" {
-		envRaw = config.Secret("JMAP_MAILBOXES", secrets)
+		envRaw = secrets.Get("JMAP_MAILBOXES")
 		if envRaw == "" {
-			envRaw = config.Secret("IMAP_MAILBOXES", secrets)
+			envRaw = secrets.Get("IMAP_MAILBOXES")
 		}
 	} else {
-		envRaw = config.Secret("IMAP_MAILBOXES", secrets)
+		envRaw = secrets.Get("IMAP_MAILBOXES")
 	}
 	var out []string
 	for _, x := range strings.Split(envRaw, ",") {
@@ -240,14 +241,14 @@ func resolveMailboxes(opts ScanOptions, provider string, secrets map[string]stri
 	return out
 }
 
-func resolveCipher(opts ScanOptions, secrets map[string]string) (*mailcrypto.Cipher, error) {
+func resolveCipher(opts ScanOptions) (*mailcrypto.Cipher, error) {
 	if opts.StoreEmails != nil && !*opts.StoreEmails {
 		return nil, nil
 	}
 	if opts.Cipher != nil {
 		return opts.Cipher, nil
 	}
-	c, err := mailcrypto.FromSecrets(secrets)
+	c, err := mailcrypto.FromSecrets()
 	if err != nil {
 		return nil, err
 	}
@@ -267,35 +268,38 @@ type resolvedProvider struct {
 	imapPass  string
 }
 
-func resolveProvider(opts ScanOptions, secrets map[string]string) (resolvedProvider, error) {
+func resolveProvider(opts ScanOptions) (resolvedProvider, error) {
 	wanted := strings.ToLower(strings.TrimSpace(opts.Provider))
 	if wanted == "" {
-		wanted = strings.ToLower(strings.TrimSpace(config.Secret("INBOX_PROVIDER", secrets)))
+		wanted = strings.ToLower(strings.TrimSpace(secrets.Get("INBOX_PROVIDER")))
 	}
 	if wanted == "" {
 		wanted = "auto"
 	}
 
-	jmapToken := config.Secret("FASTMAIL_API_TOKEN", secrets)
+	jmapToken := secrets.Get("FASTMAIL_API_TOKEN")
 	if jmapToken == "" {
-		jmapToken = config.Secret("JMAP_TOKEN", secrets)
+		jmapToken = secrets.Get("JMAP_TOKEN")
 	}
-	host := config.Secret("IMAP_HOST", secrets)
-	user := config.Secret("IMAP_USER", secrets)
-	pass := config.Secret("IMAP_PASSWORD", secrets)
+	host := secrets.Get("IMAP_HOST")
+	user := secrets.Get("IMAP_USER")
+	pass := secrets.Get("IMAP_PASSWORD")
+	if pass == "" {
+		pass = secrets.Get("IMAP_PASS")
+	}
 	hasImap := host != "" && user != "" && pass != ""
 
 	makeImap := func() (resolvedProvider, error) {
 		if !hasImap {
-			return resolvedProvider{}, errors.New("set IMAP_HOST, IMAP_USER, IMAP_PASSWORD in ~/.config/jobhunt/secrets.env")
+			return resolvedProvider{}, errors.New("set IMAP_HOST, IMAP_USER, and IMAP_PASSWORD via 'jobhunt secrets set <KEY>' (OS keyring) or environment variables")
 		}
 		port := 993
-		if ps := config.Secret("IMAP_PORT", secrets); ps != "" {
+		if ps := secrets.Get("IMAP_PORT"); ps != "" {
 			if p, err := strconv.Atoi(ps); err == nil && p > 0 {
 				port = p
 			}
 		}
-		useTLS := config.Secret("IMAP_TLS", secrets) != "false"
+		useTLS := secrets.Get("IMAP_TLS") != "false"
 		return resolvedProvider{
 			provider: "imap", imapHost: host, imapPort: port, imapTLS: useTLS, imapUser: user, imapPass: pass,
 		}, nil
@@ -304,7 +308,7 @@ func resolveProvider(opts ScanOptions, secrets map[string]string) (resolvedProvi
 	switch wanted {
 	case "jmap":
 		if jmapToken == "" {
-			return resolvedProvider{}, errors.New("set FASTMAIL_API_TOKEN (or JMAP_TOKEN) in ~/.config/jobhunt/secrets.env")
+			return resolvedProvider{}, errors.New("set FASTMAIL_API_TOKEN (or JMAP_TOKEN) via 'jobhunt secrets set FASTMAIL_API_TOKEN' (OS keyring) or environment variables")
 		}
 		return resolvedProvider{provider: "jmap", jmapToken: jmapToken}, nil
 	case "imap":
@@ -316,7 +320,7 @@ func resolveProvider(opts ScanOptions, secrets map[string]string) (resolvedProvi
 		if hasImap {
 			return makeImap()
 		}
-		return resolvedProvider{}, errors.New("set FASTMAIL_API_TOKEN (read-only JMAP) or IMAP_HOST, IMAP_USER, IMAP_PASSWORD in ~/.config/jobhunt/secrets.env")
+		return resolvedProvider{}, errors.New("set FASTMAIL_API_TOKEN (JMAP) or IMAP_HOST, IMAP_USER, IMAP_PASSWORD via 'jobhunt secrets set <KEY>' (OS keyring) or environment variables")
 	default:
 		return resolvedProvider{}, fmt.Errorf(`unknown inbox provider %q (use "auto", "jmap", or "imap")`, wanted)
 	}
@@ -1028,21 +1032,20 @@ func (v *jmapMailboxView) Archive(ctx context.Context, ids []string) ([]string, 
 
 // Scan runs the privacy-gated inbox scan over JMAP or IMAP.
 func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, error) {
-	secrets := config.LoadSecrets()
-	resolved, err := resolveProvider(opts, secrets)
+	resolved, err := resolveProvider(opts)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	cipher, err := resolveCipher(opts, secrets)
+	cipher, err := resolveCipher(opts)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	aliasDomains := resolveAliasDomains(opts, secrets)
-	plusAddresses := resolvePlusAddresses(opts, secrets)
+	aliasDomains := resolveAliasDomains(opts)
+	plusAddresses := resolvePlusAddresses(opts)
 	aliasMatching := len(aliasDomains) > 0 || len(plusAddresses) > 0
 	archiveMailbox := strings.TrimSpace(opts.ArchiveMailbox)
 	if archiveMailbox == "" {
-		archiveMailbox = strings.TrimSpace(config.Secret("INBOX_ARCHIVE_MAILBOX", secrets))
+		archiveMailbox = strings.TrimSpace(secrets.Get("INBOX_ARCHIVE_MAILBOX"))
 	}
 	if archiveMailbox == "" {
 		archiveMailbox = "Archive"
@@ -1070,12 +1073,12 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 		return res, nil
 	}
 	since := time.Now().UTC().AddDate(0, 0, -sinceDays)
-	mailboxes := resolveMailboxes(opts, resolved.provider, secrets)
+	mailboxes := resolveMailboxes(opts, resolved.provider)
 
 	if resolved.provider == "jmap" {
 		sessionURL := opts.JMAPSessionURL
 		if sessionURL == "" {
-			sessionURL = config.Secret("JMAP_SESSION_URL", secrets)
+			sessionURL = secrets.Get("JMAP_SESSION_URL")
 		}
 		if sessionURL == "" {
 			sessionURL = FastmailJMAPSessionURL

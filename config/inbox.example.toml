@@ -1,5 +1,5 @@
 # Privacy-gated inbox scan settings (Fastmail JMAP or IMAP).
-# Secrets (FASTMAIL_API_TOKEN or IMAP_PASSWORD) ALWAYS live in ~/.config/jobhunt/secrets.env, never here.
+# Secrets (FASTMAIL_API_TOKEN or IMAP_PASSWORD) ALWAYS belong in your OS keyring (`jobhunt secrets set ...`) or env vars, never here.
 
 # "auto" uses JMAP when FASTMAIL_API_TOKEN (or JMAP_TOKEN) is set,
 # otherwise falls back to IMAP (IMAP_HOST / IMAP_USER / IMAP_PASSWORD).
@@ -7,12 +7,12 @@ provider = "auto"
 
 # Custom domain for per-company email aliases (e.g. acme@example.dev, globex@example.dev).
 # Matches To / Delivered-To / X-Delivered-To headers in Stage 1 before fetching subjects or bodies.
-# Can also be set via INBOX_ALIAS_DOMAIN in ~/.config/jobhunt/secrets.env.
+# Can also be set via INBOX_ALIAS_DOMAIN in your OS keyring or environment.
 # aliasDomain = "example.dev"
 
 # Standard email address(es) used with +company subaddressing (e.g. Gmail/Fastmail):
 # "alice@gmail.com" matches To / Delivered-To / X-Delivered-To: alice+acme@gmail.com.
-# Can also be set via INBOX_PLUS_ADDRESS in ~/.config/jobhunt/secrets.env.
+# Can also be set via INBOX_PLUS_ADDRESS in your OS keyring or environment.
 # plusAddress = "alice@gmail.com"
 
 # Mailboxes to scan. Fastmail users often archive mail out of INBOX:

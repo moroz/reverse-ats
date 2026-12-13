@@ -13,7 +13,7 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 	"lukechampine.com/blake3"
 
-	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 const (
@@ -66,11 +66,11 @@ func New(secretKeyBase string) (*Cipher, error) {
 }
 
 // FromSecrets loads a Cipher from JOBHUNT_SECRET_KEY_BASE or SECRET_KEY_BASE
-// (environment variables first, then secrets.env). Returns (nil, nil) if unset.
-func FromSecrets(secrets map[string]string) (*Cipher, error) {
-	raw := config.Secret("JOBHUNT_SECRET_KEY_BASE", secrets)
+// (process environment first, then OS keyring). Returns (nil, nil) if unset.
+func FromSecrets() (*Cipher, error) {
+	raw := secrets.Get("JOBHUNT_SECRET_KEY_BASE")
 	if raw == "" {
-		raw = config.Secret("SECRET_KEY_BASE", secrets)
+		raw = secrets.Get("SECRET_KEY_BASE")
 	}
 	if strings.TrimSpace(raw) == "" {
 		return nil, nil

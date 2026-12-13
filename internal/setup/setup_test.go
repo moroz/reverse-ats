@@ -2,6 +2,7 @@ package setup
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,15 +10,18 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 func TestApplyFullWorkspaceAndStrictTOML(t *testing.T) {
+	secrets.MockInit()
+	t.Setenv("JOBHUNT_NO_KEYRING", "")
+	for _, k := range secrets.KnownKeys {
+		t.Setenv(k, "")
+	}
 	dir := filepath.Join(t.TempDir(), "my-job-search")
-	secrets := filepath.Join(t.TempDir(), "secrets.env")
-	t.Setenv("JOBHUNT_SECRETS", secrets)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("JOBHUNT_TURSO_CONFIG", "")
-	t.Setenv("TURSO_DATABASE_URL", "")
-	t.Setenv("TURSO_AUTH_TOKEN", "")
 	t.Setenv("JOBHUNT_DB", "")
 
 	opts := Options{
@@ -104,17 +108,18 @@ func TestApplyFullWorkspaceAndStrictTOML(t *testing.T) {
 	if err := json.Unmarshal(rawSettings, &parsed); err != nil {
 		t.Fatalf("invalid .claude/settings.json: %v", err)
 	}
-	if !strings.Contains(string(rawSettings), "secrets.env") {
-		t.Fatalf("expected secrets.env deny rule in .claude/settings.json")
+	if !strings.Contains(string(rawSettings), "Read(**/*.env)") {
+		t.Fatalf("expected *.env deny rule in .claude/settings.json")
 	}
 
-	// Verify secrets file has 0600 permissions.
-	sInfo, err := os.Stat(secrets)
-	if err != nil {
-		t.Fatal(err)
+	// Verify Apply does NOT scaffold any plaintext secrets.env file.
+	for _, created := range res.Created {
+		if strings.Contains(created, "secrets.env") {
+			t.Fatalf("Apply must not create plaintext secrets.env, got %v", res.Created)
+		}
 	}
-	if perm := sInfo.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("expected 0600 secrets permissions, got %o", perm)
+	if _, err := os.Stat(filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "jobhunt", "secrets.env")); !os.IsNotExist(err) {
+		t.Fatalf("expected no plaintext secrets.env under XDG_CONFIG_HOME, got err=%v", err)
 	}
 
 	// Idempotency: custom edit to AGENTS.md is never overwritten.
@@ -134,19 +139,56 @@ func TestApplyFullWorkspaceAndStrictTOML(t *testing.T) {
 		t.Fatalf("Apply overwrote existing AGENTS.md")
 	}
 
-	// Doctor checks validate configs and git repo cleanly.
+	// Doctor checks validate configs, git repo, and OS keyring cleanly without leaking secret values.
+	const canaryKeyringSecret = "super-secret-keyring-canary-value-999"
+	const canaryEnvSecret = "super-secret-env-canary-value-888"
+	if err := secrets.Set("FASTMAIL_API_TOKEN", canaryKeyringSecret); err != nil {
+		t.Fatalf("secrets.Set: %v", err)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", canaryEnvSecret)
+
 	rep := RunDoctor(paths, opts.Harnesses)
+	var sawKeyringOK, sawSecretsOK bool
 	for _, c := range rep.Checks {
 		if c.Category == "config" && c.Status != StatusOK {
 			t.Fatalf("expected config check %s OK, got %s (%s)", c.Name, c.Status, c.Detail)
 		}
-		if c.Name == "Secrets file" && c.Status != StatusOK {
-			t.Fatalf("expected Secrets file OK, got %s (%s)", c.Status, c.Detail)
+		if c.Name == "OS keyring" && c.Status == StatusOK {
+			sawKeyringOK = true
 		}
+		if c.Name == "Secrets" && c.Status == StatusOK {
+			sawSecretsOK = true
+			if !strings.Contains(c.Detail, "FASTMAIL_API_TOKEN (keyring)") || !strings.Contains(c.Detail, "ANTHROPIC_API_KEY (env)") {
+				t.Fatalf("expected Secrets check to report sources, got %q", c.Detail)
+			}
+		}
+		if strings.Contains(c.Detail, canaryKeyringSecret) || strings.Contains(c.Detail, canaryEnvSecret) ||
+			strings.Contains(c.Hint, canaryKeyringSecret) || strings.Contains(c.Hint, canaryEnvSecret) {
+			t.Fatalf("doctor leaked secret value in check %+v", c)
+		}
+	}
+	if !sawKeyringOK || !sawSecretsOK {
+		t.Fatalf("expected OS keyring and Secrets checks OK, got %+v", rep.Checks)
 	}
 	rendered := RenderSetupSummary(res, opts, rep)
 	if !strings.Contains(rendered, "Workspace ready") || !strings.Contains(rendered, "jobhunt doctor") {
 		t.Fatalf("unexpected rendered summary:\n%s", rendered)
+	}
+	if strings.Contains(rendered, canaryKeyringSecret) || strings.Contains(rendered, canaryEnvSecret) {
+		t.Fatalf("rendered setup summary leaked secret value")
+	}
+
+	// Headless / unavailable OS keyring reports WARN cleanly rather than failing.
+	secrets.MockInitWithError(errors.New("dbus session unavailable"))
+	repHeadless := RunDoctor(paths, opts.Harnesses)
+	var sawKeyringWarn bool
+	for _, c := range repHeadless.Checks {
+		if c.Name == "OS keyring" && c.Status == StatusWarn && strings.Contains(c.Detail, "mise") {
+			sawKeyringWarn = true
+		}
+	}
+	if !sawKeyringWarn {
+		t.Fatalf("expected OS keyring warn when unavailable, got %+v", repHeadless.Checks)
 	}
 }
 

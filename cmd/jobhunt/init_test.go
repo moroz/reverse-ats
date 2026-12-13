@@ -4,13 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 func TestInitDoesNotMaskLegacyConfig(t *testing.T) {
+	secrets.MockInit()
 	home := t.TempDir()
 	t.Setenv("JOBHUNT_HOME", home)
 	t.Setenv("JOBHUNT_DB", filepath.Join(home, "t.db"))
-	t.Setenv("JOBHUNT_SECRETS", filepath.Join(home, "secrets.env"))
 	t.Setenv("JOBHUNT_TURSO_CONFIG", "")
 	t.Setenv("TURSO_DATABASE_URL", "")
 	t.Setenv("TURSO_AUTH_TOKEN", "")
@@ -34,10 +36,10 @@ func TestInitDoesNotMaskLegacyConfig(t *testing.T) {
 }
 
 func TestInitScriptedHarnessesAndDoctor(t *testing.T) {
+	secrets.MockInit()
 	home := filepath.Join(t.TempDir(), "my-search")
 	t.Setenv("JOBHUNT_HOME", home)
 	t.Setenv("JOBHUNT_DB", filepath.Join(home, "data", "jobhunt.db"))
-	t.Setenv("JOBHUNT_SECRETS", filepath.Join(t.TempDir(), "secrets.env"))
 	t.Setenv("JOBHUNT_TURSO_CONFIG", "")
 	t.Setenv("TURSO_DATABASE_URL", "")
 	t.Setenv("TURSO_AUTH_TOKEN", "")

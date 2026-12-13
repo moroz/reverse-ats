@@ -9,7 +9,6 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-	"github.com/moroz/reverse-ats/internal/config"
 )
 
 var (
@@ -543,6 +542,7 @@ func (m WizardModel) View() string {
 		}
 		body.WriteString(fmt.Sprintf("%s  %s  •  %s %s\n", styleLabel.Render("Triage/DB:  "), opts.LLMProvider, styleLabel.Render("Storage:"), opts.StorageMode))
 		body.WriteString(fmt.Sprintf("%s  mise.toml=%s  •  applicant-profile.toml=%s\n", styleLabel.Render("Extras:     "), yesNo(opts.CreateMiseTOML), yesNo(opts.CreateApplicantProfile)))
+		body.WriteString(fmt.Sprintf("%s  OS keyring (`jobhunt secrets set ...` / `generate-key`) or mise/env vars\n", styleLabel.Render("Secrets:    ")))
 	}
 
 	if m.errMsg != "" {
@@ -675,7 +675,10 @@ func RenderSetupSummary(res Result, opts Options, rep DoctorReport) string {
 		addStep("Install Playwright + Chromium for form prefill", "jobhunt apply --install")
 	}
 	if opts.StorageMode == "turso" {
-		addStep("Add Turso credentials outside the repo (chmod 600)", fmt.Sprintf("$EDITOR %s", config.SecretsPath()))
+		addStep("Store Turso credentials in your OS keyring", "jobhunt secrets set TURSO_DATABASE_URL\n     jobhunt secrets set TURSO_AUTH_TOKEN")
+	}
+	if opts.EmailAliasDomain != "" {
+		addStep("Store inbox credentials & encryption key in your OS keyring", "jobhunt secrets set FASTMAIL_API_TOKEN\n     jobhunt secrets generate-key")
 	}
 	addStep("Add a company job board & scrape postings", "jobhunt detect-ats https://example.com/careers --add\n     jobhunt scrape")
 	addStep("Open the local CRM or check your next queued application", "jobhunt crm   # or: jobhunt next")

@@ -41,7 +41,9 @@ const helpText = `jobhunt — local-first reverse ATS (single-binary Go CLI + we
 Pipeline
   init [dir] [--yes] [--harness agy,claude,codex] [--storage sqlite|turso] [--no-git] [--no-mise]
                                     interactive Bubble Tea setup wizard (first run or TTY) to create a personal job-search repo
-  doctor [--json]                   verify git, mise, Playwright/Chromium, harness CLIs, TOML configs, and secrets permissions
+  doctor [--json]                   verify git, mise, Playwright/Chromium, harness CLIs, TOML configs, and OS keyring / secrets
+  secrets [status|set|delete|generate-key]
+                                    manage secrets in OS keyring (env > OS keyring; never prints values)
   run [--limit N] [--no-mark]       ingest → prefilter → triage → shortlist
   scrape [--source S] [--no-ingest]
                                     collect postings into data/raw/*.jsonl and ingest them
@@ -155,6 +157,8 @@ func run(args []string) error {
 		return cmdInit(rest...)
 	case "doctor":
 		return cmdDoctor(rest)
+	case "secrets":
+		return cmdSecrets(rest)
 	}
 
 	paths := config.ResolvePaths()
@@ -1512,7 +1516,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		if err != nil {
 			return err
 		}
-		cipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+		cipher, err := mailcrypto.FromSecrets()
 		if err != nil {
 			return err
 		}
@@ -1581,7 +1585,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		if err := parseFlexibleFlags(fs, args[1:]); err != nil {
 			return err
 		}
-		cipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+		cipher, err := mailcrypto.FromSecrets()
 		if err != nil {
 			return err
 		}
@@ -1760,7 +1764,7 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	if err != nil {
 		return err
 	}
-	mailCipher, err := mailcrypto.FromSecrets(config.LoadSecrets())
+	mailCipher, err := mailcrypto.FromSecrets()
 	if err != nil {
 		return fmt.Errorf("mail encryption key: %w", err)
 	}

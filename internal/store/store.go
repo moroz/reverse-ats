@@ -20,6 +20,7 @@ import (
 
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
+	"github.com/moroz/reverse-ats/internal/secrets"
 )
 
 const SchemaSQL = `
@@ -168,8 +169,8 @@ type tursoFileConfig struct {
 }
 
 func resolveTursoConfig() (rawURL string, authToken string, ok bool, err error) {
-	rawURL = strings.TrimSpace(os.Getenv("TURSO_DATABASE_URL"))
-	authToken = strings.TrimSpace(os.Getenv("TURSO_AUTH_TOKEN"))
+	rawURL = strings.TrimSpace(secrets.Get("TURSO_DATABASE_URL"))
+	authToken = strings.TrimSpace(secrets.Get("TURSO_AUTH_TOKEN"))
 	cfgPath := strings.TrimSpace(os.Getenv("JOBHUNT_TURSO_CONFIG"))
 	explicitCfg := cfgPath != ""
 	if cfgPath == "" {

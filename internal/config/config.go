@@ -4,12 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
-	"runtime"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -374,61 +371,25 @@ func LoadApplicantProfileOptional(paths Paths) (ApplicantProfile, error) {
 	return loadOptional[ApplicantProfile](paths, "applicant-profile")
 }
 
-func SecretsPath() string {
-	if p := os.Getenv("JOBHUNT_SECRETS"); p != "" {
-		return p
-	}
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "jobhunt", "secrets.env")
-	}
-	home, err := os.UserHomeDir()
+// ConfiguredSecretKeys returns any custom API key environment variable names configured
+// in config/llm.toml (including [essay].apiKeyEnv), ignoring missing or invalid config files.
+func ConfiguredSecretKeys(paths Paths) []string {
+	cfg, err := LoadLLMOptional(paths)
 	if err != nil {
-		return filepath.Join(".config", "jobhunt", "secrets.env")
+		return nil
 	}
-	return filepath.Join(home, ".config", "jobhunt", "secrets.env")
-}
-
-var secretLineRE = regexp.MustCompile(`^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$`)
-
-// LoadSecrets reads KEY=VALUE pairs from ~/.config/jobhunt/secrets.env (or JOBHUNT_SECRETS).
-func LoadSecrets() map[string]string {
-	out := make(map[string]string)
-	p := SecretsPath()
-	info, err := os.Stat(p)
-	if err != nil {
-		return out
-	}
-	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
-		slog.Warn("secrets file is readable by other users", "path", p, "hint", fmt.Sprintf("chmod 600 %q", p))
-	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return out
-	}
-	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
+	var out []string
+	seen := make(map[string]bool)
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		if k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
 		}
-		m := secretLineRE.FindStringSubmatch(line)
-		if m == nil {
-			continue
-		}
-		val := m[2]
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
-		out[m[1]] = val
+	}
+	add(cfg.APIKeyEnv)
+	if cfg.Essay != nil {
+		add(cfg.Essay.APIKeyEnv)
 	}
 	return out
-}
-
-// Secret looks up a secret first in process environment variables, then in secrets.env.
-func Secret(name string, secrets map[string]string) string {
-	if v, ok := os.LookupEnv(name); ok && v != "" {
-		return v
-	}
-	if secrets != nil {
-		return secrets[name]
-	}
-	return ""
 }

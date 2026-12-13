@@ -98,27 +98,25 @@ func TestBrokenAndMisplacedSettingsAreRejected(t *testing.T) {
 	}
 }
 
-func TestLoadSecrets(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "secrets.env")
-	content := "# comment\nFASTMAIL_API_TOKEN=\"tok-123\"\nIMAP_USER=alice@example.com\n"
-	if err := os.WriteFile(f, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("JOBHUNT_SECRETS", f)
-	t.Setenv("IMAP_USER", "")
-	t.Setenv("FASTMAIL_API_TOKEN", "")
+func TestConfiguredSecretKeys(t *testing.T) {
+	paths := writeConfig(t, "llm.toml", `
+provider = "openai"
+model = "gpt-4o-mini"
+apiKeyEnv = "CUSTOM_OPENAI_KEY"
 
-	s := LoadSecrets()
-	if got := Secret("FASTMAIL_API_TOKEN", s); got != "tok-123" {
-		t.Fatalf("got token %q", got)
+[essay]
+provider = "anthropic"
+model = "claude-opus-4-6"
+apiKeyEnv = "CUSTOM_ESSAY_KEY"
+`)
+	got := ConfiguredSecretKeys(paths)
+	if len(got) != 2 || got[0] != "CUSTOM_OPENAI_KEY" || got[1] != "CUSTOM_ESSAY_KEY" {
+		t.Fatalf("ConfiguredSecretKeys = %v, want [CUSTOM_OPENAI_KEY CUSTOM_ESSAY_KEY]", got)
 	}
-	if got := Secret("IMAP_USER", s); got != "alice@example.com" {
-		t.Fatalf("got user %q", got)
-	}
-	t.Setenv("IMAP_USER", "override@example.com")
-	if got := Secret("IMAP_USER", s); got != "override@example.com" {
-		t.Fatalf("env override failed: %q", got)
+
+	// Missing llm.toml returns nil cleanly.
+	if empty := ConfiguredSecretKeys(Paths{ConfigDir: t.TempDir()}); len(empty) != 0 {
+		t.Fatalf("expected no configured keys when llm.toml absent, got %v", empty)
 	}
 }
 
