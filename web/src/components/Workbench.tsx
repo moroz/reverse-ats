@@ -122,12 +122,14 @@ export function Workbench({
   tabCounts,
   filters,
   cvNamePrefix = "CV",
+  essayModel,
 }: {
   items: JobListView[];
   total: number;
   tabCounts: Record<TabKey, number>;
   filters: WorkbenchFilters;
   cvNamePrefix?: string;
+  essayModel?: string;
 }) {
   const { pathname, searchParams: sp, navigate, refresh } = useRouter();
   const toast = useToast();
@@ -743,7 +745,7 @@ export function Workbench({
               </div>
             </div>
             {detail && detail.id === cur.id ? (
-              <JobDetailPanel job={detail} cvNamePrefix={cvNamePrefix} />
+              <JobDetailPanel job={detail} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />
             ) : (
               <div className="space-y-4 p-5" role="status" aria-label={`Loading #${cur.id}`}>
                 <div className="flex items-start gap-3">

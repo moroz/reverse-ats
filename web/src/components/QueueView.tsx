@@ -37,19 +37,29 @@ import {
   isPrepJobFailed,
   type ApplyStageResult,
   type JobDetailView,
+  type PrepareMode,
   type QueueItemView,
   type QueueResponse,
   type RemoteMode,
   type Status,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { CompanyFlags, PrepJobBadge, QueueRankBadge, RemotePill, SalaryBadge, ScoreBadge, StatusBadge } from "./job-badges";
+import {
+  CompanyFlags,
+  EssayCountBadge,
+  PrepJobBadge,
+  QueueRankBadge,
+  RemotePill,
+  SalaryBadge,
+  ScoreBadge,
+  StatusBadge,
+} from "./job-badges";
 import { JobDetailPanel } from "./JobDetail";
 import { useToast } from "./Toast";
 
 const SHORTCUTS_KEY = "jobhunt.shortcuts";
 
-type ReadinessFilter = "all" | "ready" | "pinned" | "schema" | "needs_prep";
+type ReadinessFilter = "all" | "ready" | "no_essays" | "pinned" | "schema" | "needs_prep";
 
 function shortcutTarget(el: EventTarget | null): "page" | "row" | "pane" | null {
   if (!(el instanceof HTMLElement) || el === document.body || el === document.documentElement) return "page";
@@ -65,9 +75,11 @@ function hasOpenOverlay(): boolean {
 export function QueueView({
   data,
   cvNamePrefix = "CV",
+  essayModel,
 }: {
   data: QueueResponse;
   cvNamePrefix?: string;
+  essayModel?: string;
 }) {
   const { navigate, refresh } = useRouter();
   const toast = useToast();
@@ -104,6 +116,9 @@ export function QueueView({
     const needle = q.trim().toLowerCase();
     return data.items.filter((item) => {
       if (readiness === "ready" && !item.ready) return false;
+      if (readiness === "no_essays" && !(item.application?.hasFormSchema && item.application.requiredEssayCount === 0)) {
+        return false;
+      }
       if (readiness === "pinned" && !item.explicit) return false;
       if (readiness === "schema" && !item.application?.hasFormSchema) return false;
       if (
@@ -181,18 +196,29 @@ export function QueueView({
     };
   }, [refresh]);
 
-  const prevActivePrepRef = useRef(new Map<number, string>());
+  const prevActivePrepRef = useRef(new Map<number, { company: string; mode?: PrepareMode }>());
   useEffect(() => {
     const prev = prevActivePrepRef.current;
-    const next = new Map<number, string>();
+    const next = new Map<number, { company: string; mode?: PrepareMode }>();
     for (const item of data.items) {
       if (isPrepJobActive(item.prepJob)) {
-        next.set(item.id, item.company);
+        next.set(item.id, { company: item.company, mode: item.prepJob?.mode });
       } else if (prev.has(item.id)) {
+        const prevEntry = prev.get(item.id);
+        const mode = item.prepJob?.mode ?? prevEntry?.mode;
         if (item.prepJob?.state === "completed") {
-          toast(`Prepared #${item.id} ${item.company}`);
+          toast(
+            mode === "essays"
+              ? `Drafted essays for #${item.id} ${item.company}`
+              : `Prepared factual fields for #${item.id} ${item.company}`,
+          );
         } else if (isPrepJobFailed(item.prepJob)) {
-          toast(`Prepare failed for #${item.id} ${item.company}`, "error");
+          toast(
+            mode === "essays"
+              ? `Essay drafting failed for #${item.id} ${item.company}`
+              : `Factual prep failed for #${item.id} ${item.company}`,
+            "error",
+          );
         }
       }
     }
@@ -350,14 +376,18 @@ export function QueueView({
   );
 
   const prepareJob = useCallback(
-    async (job: QueueItemView) => {
+    async (job: QueueItemView, mode: PrepareMode = "factual") => {
       setPreparingIds((prev) => new Set(prev).add(job.id));
       try {
-        const res = await api.prepareJob(job.id);
+        const res = await api.prepareJob(job.id, mode);
         if (res.duplicate && res.state !== "available") {
           toast(`#${job.id} ${job.company} is already ${res.state}`);
         } else {
-          toast(`Queued AI preparation for #${job.id} ${job.company}`);
+          toast(
+            mode === "essays"
+              ? `Queued essay drafting for #${job.id} ${job.company}`
+              : `Queued factual prep for #${job.id} ${job.company}`,
+          );
         }
         refresh();
       } catch (e) {
@@ -623,6 +653,7 @@ export function QueueView({
             <SelectContent>
               <SelectItem value="all">All queued</SelectItem>
               <SelectItem value="ready">Ready / prepped</SelectItem>
+              <SelectItem value="no_essays">No essays</SelectItem>
               <SelectItem value="pinned">Pinned (Q#)</SelectItem>
               <SelectItem value="schema">Has form schema</SelectItem>
               <SelectItem value="needs_prep">Needs prep</SelectItem>
@@ -895,6 +926,15 @@ export function QueueView({
                         </Badge>
                       )}
 
+                      {app?.hasFormSchema && (
+                        <EssayCountBadge
+                          hasFormSchema={app.hasFormSchema}
+                          essayCount={app.essayCount}
+                          requiredEssayCount={app.requiredEssayCount}
+                          unansweredEssayCount={app.unansweredEssayCount}
+                        />
+                      )}
+
                       {app?.hasCoverLetter && (
                         <Badge variant="outline" className="rounded-md px-1.5 font-medium text-foreground/80">
                           <FileText className="mr-0.5 size-3" aria-hidden />
@@ -1003,12 +1043,14 @@ export function QueueView({
                             </TooltipTrigger>
                             <TooltipContent>
                               {prepActive && !prepRetryable
-                                ? `Preparation ${item.prepJob?.state}…`
+                                ? item.prepJob?.mode === "essays"
+                                  ? `Essay drafting ${item.prepJob?.state}…`
+                                  : `Factual prep ${item.prepJob?.state}…`
                                 : prepFailed || prepRetryable
-                                  ? "Retry AI preparation"
+                                  ? "Retry preparation"
                                   : item.application
-                                    ? "Re-prepare with AI"
-                                    : "Prepare with AI"}
+                                    ? "Re-run factual prep (fast)"
+                                    : "Prepare factual fields (fast)"}
                             </TooltipContent>
                           </Tooltip>
                         );
@@ -1183,6 +1225,7 @@ export function QueueView({
               <JobDetailPanel
                 job={detail}
                 cvNamePrefix={cvNamePrefix}
+                essayModel={essayModel}
                 onChanged={(next) => setDetail(next)}
                 stageResult={stageResults[detail.id] ?? null}
                 onStageResult={(res) => {

@@ -7,6 +7,7 @@ import {
   Copy,
   ExternalLink,
   FileCheck2,
+  FilePenLine,
   History,
   Loader2,
   MailOpen,
@@ -42,12 +43,22 @@ import {
   type ApplyStageResult,
   type InboxItemView,
   type JobDetailView,
+  type PrepareMode,
   type RelatedJobView,
   type Status,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { EmailViewerDialog, InboxLabelBadge } from "./EmailViewerDialog";
-import { PrepJobBadge, QueueRankBadge, RemotePill, SalaryBadge, ScoreBadge, StatusBadge, VerdictPill } from "./job-badges";
+import {
+  EssayCountBadge,
+  PrepJobBadge,
+  QueueRankBadge,
+  RemotePill,
+  SalaryBadge,
+  ScoreBadge,
+  StatusBadge,
+  VerdictPill,
+} from "./job-badges";
 import { useToast } from "./Toast";
 
 const QUICK: Array<{ status: Status; label: string }> = [
@@ -79,6 +90,7 @@ function Section({ title, children, right }: { title: string; children: React.Re
 export function JobDetailPanel({
   job,
   cvNamePrefix = "CV",
+  essayModel,
   onChanged,
   headingLevel = 2,
   stageResult: externalStageResult,
@@ -86,6 +98,7 @@ export function JobDetailPanel({
 }: {
   job: JobDetailView;
   cvNamePrefix?: string;
+  essayModel?: string;
   onChanged?: (j: JobDetailView) => void;
   headingLevel?: 1 | 2;
   stageResult?: ApplyStageResult | null;
@@ -186,10 +199,20 @@ export function JobDetailPanel({
         onChanged?.(next);
         if (!isPrepJobActive(next.prepJob)) {
           refresh();
+          const isEssays = next.prepJob?.mode === "essays";
           if (next.prepJob?.state === "completed") {
-            toast(`Prepared application for #${next.id} ${next.company}`);
+            toast(
+              isEssays
+                ? `Drafted essays for #${next.id} ${next.company}`
+                : `Prepared factual fields for #${next.id} ${next.company}`,
+            );
           } else if (isPrepJobFailed(next.prepJob)) {
-            toast(`Preparation failed for #${next.id} ${next.company}`, "error");
+            toast(
+              isEssays
+                ? `Essay drafting failed for #${next.id} ${next.company}`
+                : `Factual prep failed for #${next.id} ${next.company}`,
+              "error",
+            );
           }
         }
       } catch {
@@ -223,17 +246,21 @@ export function JobDetailPanel({
     onStageResult?.(null);
   }
 
-  async function prepareWithAI() {
+  async function prepareWithAI(mode: PrepareMode = "factual") {
     setPrepSubmitting(true);
     try {
-      const res = await api.prepareJob(j.id);
+      const res = await api.prepareJob(j.id, mode);
       const next: JobDetailView = { ...j, prepJob: res.prepJob ?? j.prepJob };
       setCurrent(next);
       onChanged?.(next);
       if (res.duplicate && res.state !== "available") {
-        toast(`#${j.id} ${j.company} preparation is already ${res.state}`);
+        toast(`#${j.id} ${j.company} ${mode === "essays" ? "essay drafting" : "factual prep"} is already ${res.state}`);
       } else {
-        toast(`Queued AI preparation for #${j.id} ${j.company}`);
+        toast(
+          mode === "essays"
+            ? `Queued essay drafting for #${j.id} ${j.company}`
+            : `Queued factual prep for #${j.id} ${j.company}`,
+        );
       }
       refresh();
     } catch (e) {
@@ -597,31 +624,66 @@ export function JobDetailPanel({
                     {applying ? "Staging…" : "Apply in Brave"}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  variant={j.application ? "outline" : "default"}
-                  size="sm"
-                  className="h-6 px-2 text-xs"
-                  disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
-                  onClick={prepareWithAI}
-                >
-                  {prepSubmitting || (prepActive && !prepRetryable) ? (
-                    <Loader2 className="size-3 animate-spin" aria-hidden />
-                  ) : prepFailed || prepRetryable ? (
-                    <RotateCw className="size-3" aria-hidden />
-                  ) : (
-                    <Sparkles className="size-3" aria-hidden />
-                  )}
-                  {prepActive && !prepRetryable
-                    ? j.prepJob?.state === "running"
-                      ? "Preparing…"
-                      : "Queued…"
-                    : prepFailed || prepRetryable
-                      ? "Retry prepare"
-                      : j.application
-                        ? "Re-prepare"
-                        : "Prepare with AI"}
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant={j.application ? "outline" : "default"}
+                      size="sm"
+                      className="h-6 px-2 text-xs"
+                      disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
+                      onClick={() => prepareWithAI("factual")}
+                    >
+                      {prepSubmitting || (prepActive && !prepRetryable && j.prepJob?.mode !== "essays") ? (
+                        <Loader2 className="size-3 animate-spin" aria-hidden />
+                      ) : prepFailed || prepRetryable ? (
+                        <RotateCw className="size-3" aria-hidden />
+                      ) : (
+                        <Sparkles className="size-3" aria-hidden />
+                      )}
+                      {prepActive && !prepRetryable && j.prepJob?.mode !== "essays"
+                        ? j.prepJob?.state === "running"
+                          ? "Preparing…"
+                          : "Queued…"
+                        : prepFailed || prepRetryable
+                          ? "Retry prepare"
+                          : j.application
+                            ? "Re-prepare"
+                            : "Prepare"}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Fast factual prep: fetch live schema &amp; fill factual fields only</TooltipContent>
+                </Tooltip>
+                {j.application && j.application.unansweredEssayCount > 0 && !j.application.noAiAttestation && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        className="h-6 border border-violet-500/35 bg-violet-500/12 px-2 text-xs text-violet-800 hover:bg-violet-500/20 dark:text-violet-200"
+                        disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
+                        onClick={() => prepareWithAI("essays")}
+                      >
+                        {prepActive && !prepRetryable && j.prepJob?.mode === "essays" ? (
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                        ) : (
+                          <FilePenLine className="size-3" aria-hidden />
+                        )}
+                        {prepActive && !prepRetryable && j.prepJob?.mode === "essays"
+                          ? j.prepJob?.state === "running"
+                            ? "Drafting…"
+                            : "Queued…"
+                          : `Draft essays (${j.application.unansweredEssayCount})`}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {essayModel
+                        ? `Draft open-ended essays using ${essayModel} + career dossiers`
+                        : "Draft open-ended essays using [essay] strong model + career dossiers"}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
                 <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setEditingApp(true)}>
                   <Pencil className="size-3" aria-hidden />
                   {j.application ? "Edit" : "Manual edit"}
@@ -654,7 +716,7 @@ export function JobDetailPanel({
                 size="sm"
                 className="h-6 px-2 text-xs"
                 disabled={prepSubmitting}
-                onClick={prepareWithAI}
+                onClick={() => prepareWithAI(j.prepJob?.mode ?? "factual")}
               >
                 <RotateCw className="size-3" aria-hidden />
                 {prepRetryable ? "Retry now" : "Retry"}
@@ -690,6 +752,23 @@ export function JobDetailPanel({
                 >
                   <FileCheck2 className="mr-1 size-3" aria-hidden />
                   Schema{j.application.formFieldCount > 0 ? ` (${j.application.formFieldCount})` : ""}
+                </Badge>
+              )}
+              {j.application.hasFormSchema && (
+                <EssayCountBadge
+                  hasFormSchema={j.application.hasFormSchema}
+                  essayCount={j.application.essayCount}
+                  requiredEssayCount={j.application.requiredEssayCount}
+                  unansweredEssayCount={j.application.unansweredEssayCount}
+                />
+              )}
+              {j.application.noAiAttestation && (
+                <Badge
+                  variant="outline"
+                  className="rounded-md border-rose-500/40 bg-rose-500/10 px-2 font-medium text-rose-700 dark:text-rose-300"
+                  title="Posting requires own-words answers without AI — essay drafting is disabled"
+                >
+                  No-AI attestation
                 </Badge>
               )}
               {j.application.emailAlias && (

@@ -35,7 +35,15 @@ const EMPTY_TABS: Record<TabKey, number> = {
   all: 0,
 };
 
-function WorkbenchPage({ stats, cvNamePrefix }: { stats: StatsResponse | null; cvNamePrefix: string }) {
+function WorkbenchPage({
+  stats,
+  cvNamePrefix,
+  essayModel,
+}: {
+  stats: StatsResponse | null;
+  cvNamePrefix: string;
+  essayModel?: string;
+}) {
   const { search, searchParams, refreshTick } = useRouter();
   const toast = useToast();
   const filters = useMemo(() => parseFilters(searchParams), [searchParams]);
@@ -59,6 +67,7 @@ function WorkbenchPage({ stats, cvNamePrefix }: { stats: StatsResponse | null; c
       tabCounts={stats?.tabs ?? EMPTY_TABS}
       filters={filters}
       cvNamePrefix={cvNamePrefix}
+      essayModel={essayModel}
     />
   );
 }
@@ -96,7 +105,7 @@ function DashboardPage() {
   return <Dashboard data={data} />;
 }
 
-function QueuePage({ cvNamePrefix }: { cvNamePrefix: string }) {
+function QueuePage({ cvNamePrefix, essayModel }: { cvNamePrefix: string; essayModel?: string }) {
   const { searchParams, refreshTick } = useRouter();
   const toast = useToast();
   const includeDuplicates =
@@ -125,7 +134,7 @@ function QueuePage({ cvNamePrefix }: { cvNamePrefix: string }) {
       </div>
     );
   }
-  return <QueueView data={data} cvNamePrefix={cvNamePrefix} />;
+  return <QueueView data={data} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />;
 }
 
 function PipelinePage() {
@@ -157,7 +166,7 @@ function PipelinePage() {
   return <PipelineBoard columns={data.columns} showClosed={data.showClosed} />;
 }
 
-function JobPage({ id, cvNamePrefix }: { id: number; cvNamePrefix: string }) {
+function JobPage({ id, cvNamePrefix, essayModel }: { id: number; cvNamePrefix: string; essayModel?: string }) {
   const { refreshTick } = useRouter();
   const [job, setJob] = useState<JobDetailView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -187,7 +196,7 @@ function JobPage({ id, cvNamePrefix }: { id: number; cvNamePrefix: string }) {
         {error ? (
           <div className="p-5 text-sm text-destructive">{error}</div>
         ) : job && job.id === id ? (
-          <JobDetailPanel job={job} cvNamePrefix={cvNamePrefix} headingLevel={1} />
+          <JobDetailPanel job={job} cvNamePrefix={cvNamePrefix} essayModel={essayModel} headingLevel={1} />
         ) : (
           <div className="space-y-4 p-5">
             <Skeleton className="h-12 w-64" />
@@ -220,6 +229,7 @@ function Shell() {
   }, [refreshTick]);
 
   const cvNamePrefix = meta?.cvNamePrefix || "CV";
+  const essayModel = meta?.essayModel || undefined;
   const jobMatch = pathname.match(/^\/jobs\/(\d+)$/);
 
   return (
@@ -229,13 +239,13 @@ function Shell() {
         {pathname.startsWith("/dashboard") || pathname.startsWith("/inbox") ? (
           <DashboardPage />
         ) : pathname.startsWith("/queue") ? (
-          <QueuePage cvNamePrefix={cvNamePrefix} />
+          <QueuePage cvNamePrefix={cvNamePrefix} essayModel={essayModel} />
         ) : pathname.startsWith("/pipeline") ? (
           <PipelinePage />
         ) : jobMatch ? (
-          <JobPage id={Number(jobMatch[1])} cvNamePrefix={cvNamePrefix} />
+          <JobPage id={Number(jobMatch[1])} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />
         ) : (
-          <WorkbenchPage stats={stats} cvNamePrefix={cvNamePrefix} />
+          <WorkbenchPage stats={stats} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />
         )}
       </div>
       <Toaster richColors closeButton />

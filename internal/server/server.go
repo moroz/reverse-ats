@@ -351,33 +351,40 @@ type RelatedGroupView struct {
 }
 
 type ApplicationView struct {
-	ApplyURL       *string                `json:"applyUrl"`
-	ATSType        *string                `json:"atsType"`
-	EmailAlias     *string                `json:"emailAlias"`
-	SalaryAsk      *string                `json:"salaryAsk"`
-	CVVariant      *string                `json:"cvVariant"`
-	CoverLetter    *string                `json:"coverLetter"`
-	Notes          *string                `json:"notes"`
-	HasFormSchema  bool                   `json:"hasFormSchema"`
-	FormFieldCount int                    `json:"formFieldCount"`
-	FormFields     []apply.FormField      `json:"formFields,omitempty"`
-	Answers        []model.ResolvedAnswer `json:"answers"`
-	AnswersRaw     map[string]any         `json:"answersRaw,omitempty"`
-	UpdatedAt      string                 `json:"updatedAt"`
+	ApplyURL             *string                `json:"applyUrl"`
+	ATSType              *string                `json:"atsType"`
+	EmailAlias           *string                `json:"emailAlias"`
+	SalaryAsk            *string                `json:"salaryAsk"`
+	CVVariant            *string                `json:"cvVariant"`
+	CoverLetter          *string                `json:"coverLetter"`
+	Notes                *string                `json:"notes"`
+	HasFormSchema        bool                   `json:"hasFormSchema"`
+	FormFieldCount       int                    `json:"formFieldCount"`
+	EssayCount           int                    `json:"essayCount"`
+	RequiredEssayCount   int                    `json:"requiredEssayCount"`
+	UnansweredEssayCount int                    `json:"unansweredEssayCount"`
+	NoAIAttestation      bool                   `json:"noAiAttestation"`
+	FormFields           []apply.FormField      `json:"formFields,omitempty"`
+	Answers              []model.ResolvedAnswer `json:"answers"`
+	AnswersRaw           map[string]any         `json:"answersRaw,omitempty"`
+	UpdatedAt            string                 `json:"updatedAt"`
 }
 
 type QueueApplicationSummary struct {
-	ApplyURL       *string `json:"applyUrl"`
-	ATSType        *string `json:"atsType"`
-	EmailAlias     *string `json:"emailAlias"`
-	SalaryAsk      *string `json:"salaryAsk"`
-	CVVariant      *string `json:"cvVariant"`
-	HasFormSchema  bool    `json:"hasFormSchema"`
-	FormFieldCount int     `json:"formFieldCount"`
-	AnswerCount    int     `json:"answerCount"`
-	HasCoverLetter bool    `json:"hasCoverLetter"`
-	HasNotes       bool    `json:"hasNotes"`
-	UpdatedAt      string  `json:"updatedAt"`
+	ApplyURL             *string `json:"applyUrl"`
+	ATSType              *string `json:"atsType"`
+	EmailAlias           *string `json:"emailAlias"`
+	SalaryAsk            *string `json:"salaryAsk"`
+	CVVariant            *string `json:"cvVariant"`
+	HasFormSchema        bool    `json:"hasFormSchema"`
+	FormFieldCount       int     `json:"formFieldCount"`
+	EssayCount           int     `json:"essayCount"`
+	RequiredEssayCount   int     `json:"requiredEssayCount"`
+	UnansweredEssayCount int     `json:"unansweredEssayCount"`
+	AnswerCount          int     `json:"answerCount"`
+	HasCoverLetter       bool    `json:"hasCoverLetter"`
+	HasNotes             bool    `json:"hasNotes"`
+	UpdatedAt            string  `json:"updatedAt"`
 }
 
 type QueueItemView struct {
@@ -604,20 +611,36 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 				formFields = parsed.Fields
 			}
 		}
+		essayCount, reqEssayCount, unansweredEssayCount := apply.CountEssayFields(formFields, rawAns)
+		attestTexts := make([]string, 0, len(formFields)+2)
+		if d.Description != nil {
+			attestTexts = append(attestTexts, *d.Description)
+		}
+		if d.Application.Notes != nil {
+			attestTexts = append(attestTexts, *d.Application.Notes)
+		}
+		for _, f := range formFields {
+			attestTexts = append(attestTexts, f.Title)
+		}
+		noAIAttestation := prepare.HasNoAIAttestation(attestTexts...)
 		appView = &ApplicationView{
-			ApplyURL:       safeApplyURL,
-			ATSType:        d.Application.ATSType,
-			EmailAlias:     d.Application.EmailAlias,
-			SalaryAsk:      d.Application.SalaryAsk,
-			CVVariant:      d.Application.CVVariant,
-			CoverLetter:    d.Application.CoverLetter,
-			Notes:          d.Application.Notes,
-			HasFormSchema:  hasFormSchema,
-			FormFieldCount: len(formFields),
-			FormFields:     formFields,
-			Answers:        resolved,
-			AnswersRaw:     rawAns,
-			UpdatedAt:      s.formatDateTime(d.Application.UpdatedAt),
+			ApplyURL:             safeApplyURL,
+			ATSType:              d.Application.ATSType,
+			EmailAlias:           d.Application.EmailAlias,
+			SalaryAsk:            d.Application.SalaryAsk,
+			CVVariant:            d.Application.CVVariant,
+			CoverLetter:          d.Application.CoverLetter,
+			Notes:                d.Application.Notes,
+			HasFormSchema:        hasFormSchema,
+			FormFieldCount:       len(formFields),
+			EssayCount:           essayCount,
+			RequiredEssayCount:   reqEssayCount,
+			UnansweredEssayCount: unansweredEssayCount,
+			NoAIAttestation:      noAIAttestation,
+			FormFields:           formFields,
+			Answers:              resolved,
+			AnswersRaw:           rawAns,
+			UpdatedAt:            s.formatDateTime(d.Application.UpdatedAt),
 		}
 	}
 	var prepJob *prepare.PrepJobStatus
@@ -653,11 +676,18 @@ func (s *Server) handleMeta(c *echo.Context) error {
 		cdpURL = s.applier.CDPURL()
 		browserProfile = s.applier.BrowserProfile()
 	}
+	essayModel := ""
+	if s.opts.Paths.ConfigDir != "" {
+		if llmCfg, err := config.LoadLLMOptional(s.opts.Paths); err == nil {
+			essayModel = llmCfg.EffectiveEssayModelLabel()
+		}
+	}
 	return c.JSON(http.StatusOK, map[string]any{
 		"cvNamePrefix":   s.opts.CVNamePrefix,
 		"backend":        string(s.store.Backend),
 		"syncCapable":    s.store.SyncCapable(),
 		"prepEnabled":    s.prepQueue != nil,
+		"essayModel":     essayModel,
 		"applyEnabled":   s.applier != nil,
 		"cdpUrl":         cdpURL,
 		"browserProfile": browserProfile,
@@ -737,14 +767,16 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 				}
 			}
 			hasFormSchema := appRec.FormSchemaJSON != nil && strings.TrimSpace(*appRec.FormSchemaJSON) != ""
-			formFieldCount := 0
+			var formFields []apply.FormField
 			if hasFormSchema {
 				if parsed, pErr := apply.ParseSchemaJSON(*appRec.FormSchemaJSON); pErr == nil && parsed != nil {
-					formFieldCount = len(parsed.Fields)
+					formFields = parsed.Fields
 				}
 			}
-			resolved, _ := model.ResolveApplicationAnswers(appRec.FormSchemaJSON, appRec.AnswersJSON)
+			formFieldCount := len(formFields)
+			resolved, rawAns := model.ResolveApplicationAnswers(appRec.FormSchemaJSON, appRec.AnswersJSON)
 			answerCount := len(resolved)
+			essayCount, reqEssayCount, unansweredEssayCount := apply.CountEssayFields(formFields, rawAns)
 			hasCoverLetter := appRec.CoverLetter != nil && strings.TrimSpace(*appRec.CoverLetter) != ""
 			hasNotes := appRec.Notes != nil && strings.TrimSpace(*appRec.Notes) != ""
 
@@ -759,17 +791,20 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 			}
 			stagedCount++
 			appSummary = &QueueApplicationSummary{
-				ApplyURL:       safeApplyURL,
-				ATSType:        appRec.ATSType,
-				EmailAlias:     appRec.EmailAlias,
-				SalaryAsk:      appRec.SalaryAsk,
-				CVVariant:      appRec.CVVariant,
-				HasFormSchema:  hasFormSchema,
-				FormFieldCount: formFieldCount,
-				AnswerCount:    answerCount,
-				HasCoverLetter: hasCoverLetter,
-				HasNotes:       hasNotes,
-				UpdatedAt:      s.formatDateTime(appRec.UpdatedAt),
+				ApplyURL:             safeApplyURL,
+				ATSType:              appRec.ATSType,
+				EmailAlias:           appRec.EmailAlias,
+				SalaryAsk:            appRec.SalaryAsk,
+				CVVariant:            appRec.CVVariant,
+				HasFormSchema:        hasFormSchema,
+				FormFieldCount:       formFieldCount,
+				EssayCount:           essayCount,
+				RequiredEssayCount:   reqEssayCount,
+				UnansweredEssayCount: unansweredEssayCount,
+				AnswerCount:          answerCount,
+				HasCoverLetter:       hasCoverLetter,
+				HasNotes:             hasNotes,
+				UpdatedAt:            s.formatDateTime(appRec.UpdatedAt),
 			}
 			if appRec.ATSType != nil && strings.TrimSpace(*appRec.ATSType) != "" {
 				v := strings.ToLower(strings.TrimSpace(*appRec.ATSType))
@@ -1138,6 +1173,28 @@ func (s *Server) handlePrepareJob(c *echo.Context) error {
 	if s.prepQueue == nil {
 		return echo.NewHTTPError(http.StatusServiceUnavailable, "Background preparation queue is not enabled")
 	}
+	rawMode := strings.TrimSpace(c.QueryParam("mode"))
+	if c.Request().Body != nil {
+		rawBody, err := io.ReadAll(io.LimitReader(c.Request().Body, 64<<10))
+		if err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, "failed to read request body")
+		}
+		if len(strings.TrimSpace(string(rawBody))) > 0 {
+			var body struct {
+				Mode string `json:"mode"`
+			}
+			if err := json.Unmarshal(rawBody, &body); err != nil {
+				return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
+			}
+			if strings.TrimSpace(body.Mode) != "" {
+				rawMode = strings.TrimSpace(body.Mode)
+			}
+		}
+	}
+	mode, err := prepare.NormalizeMode(rawMode)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+	}
 	job, err := s.store.GetJob(id)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
@@ -1145,12 +1202,13 @@ func (s *Server) handlePrepareJob(c *echo.Context) error {
 	if job == nil {
 		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
 	}
-	res, err := s.prepQueue.Enqueue(c.Request().Context(), id)
+	res, err := s.prepQueue.EnqueueMode(c.Request().Context(), id, mode)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	c.Logger().Info("enqueued application preparation",
 		slog.Int64("job_id", id),
+		slog.String("mode", mode),
 		slog.Int64("river_job_id", res.RiverJobID),
 		slog.String("state", res.State),
 		slog.Bool("duplicate", res.Duplicate),

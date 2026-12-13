@@ -129,8 +129,59 @@ export function CompanyFlags({ prior, open }: { prior: number; open: number }) {
   );
 }
 
+export function EssayCountBadge({
+  hasFormSchema,
+  essayCount,
+  requiredEssayCount,
+  unansweredEssayCount,
+}: {
+  hasFormSchema: boolean;
+  essayCount: number;
+  requiredEssayCount: number;
+  unansweredEssayCount: number;
+}) {
+  if (!hasFormSchema) return null;
+
+  let label: string;
+  let tone: string;
+  let tooltip: string;
+
+  if (essayCount === 0) {
+    label = "0 essays";
+    tone = "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300";
+    tooltip = "Fast lane — no open-ended essay questions in form schema";
+  } else if (unansweredEssayCount === 0) {
+    label = `${essayCount} ${essayCount === 1 ? "essay" : "essays"} ready`;
+    tone = "border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300";
+    tooltip = `All ${essayCount} essay field${essayCount === 1 ? "" : "s"} answered`;
+  } else if (requiredEssayCount === 0) {
+    label = "0 req essays";
+    tone = "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    tooltip = `No required essays (${unansweredEssayCount} optional essay field${unansweredEssayCount === 1 ? "" : "s"} unanswered)`;
+  } else {
+    label =
+      unansweredEssayCount < essayCount
+        ? `${unansweredEssayCount} ${unansweredEssayCount === 1 ? "essay" : "essays"} left`
+        : `${essayCount} ${essayCount === 1 ? "essay" : "essays"}`;
+    tone = "border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300";
+    tooltip = `${requiredEssayCount} required essay field${requiredEssayCount === 1 ? "" : "s"}, ${unansweredEssayCount} of ${essayCount} unanswered`;
+  }
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge variant="outline" className={cn("num rounded-md px-1.5 font-medium", tone)}>
+          {label}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent>{tooltip}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined }) {
   if (!job) return null;
+  const isEssays = job.mode === "essays";
 
   if (job.state === "running") {
     return (
@@ -139,7 +190,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-blue-500/40 bg-blue-500/12 px-1.5 font-medium text-blue-700 dark:text-blue-300"
       >
         <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
-        Preparing…
+        {isEssays ? "Drafting essays…" : "Preparing factual…"}
       </Badge>
     );
   }
@@ -151,7 +202,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-violet-500/35 bg-violet-500/10 px-1.5 font-medium text-violet-700 dark:text-violet-300"
       >
         <Clock className="mr-1 size-3" aria-hidden />
-        Queued
+        {isEssays ? "Essays queued" : "Factual queued"}
       </Badge>
     );
   }
@@ -163,7 +214,9 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-medium text-amber-800 dark:text-amber-300"
       >
         <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
-        Retrying ({job.attempt}/{job.maxAttempts})
+        {isEssays
+          ? `Retrying essays (${job.attempt}/${job.maxAttempts})`
+          : `Retrying (${job.attempt}/${job.maxAttempts})`}
       </Badge>
     );
     if (!job.lastError) return badge;
@@ -182,7 +235,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-rose-500/40 bg-rose-500/12 px-1.5 font-medium text-rose-700 dark:text-rose-300"
       >
         <AlertCircle className="mr-1 size-3" aria-hidden />
-        Failed
+        {isEssays ? "Essays failed" : "Prep failed"}
       </Badge>
     );
     if (!job.lastError) return badge;

@@ -38,6 +38,8 @@ var (
 	nonAlnumRE          = regexp.MustCompile(`[^a-z0-9]+`)
 	nonFileSafeRE       = regexp.MustCompile(`[^a-zA-Z0-9]+`)
 	legalConsentRE      = regexp.MustCompile(`(?i)privacy policy|privacy notice|consent|signature|sign your|retaining your data|data retention|gdpr|terms and conditions|politically exposed|\bpep\b|sanctions|background check|i certify|i declare|i acknowledge|i agree to|equal opportunity|gender identity|race/ethnicity|veteran status|disability status`)
+	essayTitleRE        = regexp.MustCompile(`(?i)(why do you|why are you|why us\b|why this|why [a-z0-9][a-z0-9 ._-]{1,30}\?|tell us about|describe a\b|describe your|describe how|outline your|walk us through|share a\b|what excites|what interests|what motivates|what draws|what attracted|cover letter|motivation letter|motivational letter|letter of motivation|anything else|additional information|additional notes|about yourself|project you|proudest|proud of|challenge you|difficult problem|hardest problem|your experience with|experience building|how would you|how have you|in your own words|pitch yourself|favorite.*and why|what makes you)`)
+	factualTitleRE      = regexp.MustCompile(`(?i)^(first name|last name|full name|legal name|preferred name|name|email|email address|phone|phone number|mobile|pronouns|preferred pronouns|location|city|country|timezone|time zone|address|mailing address|website|portfolio|github|linkedin|twitter|x url|current company|current employer|current title|notice period|start date|earliest start date|available start date|referred by|referral)\s*\*?$|\b(linkedin|github|portfolio url|website url|personal website|salary|compensation|expected pay|rate expectation|notice period|earliest start|start date|when can you start|when could you start|visa|sponsorship|work authori[sz]ation|authori[sz]ed to work|eligible to work|right to work|passport|pronouns|how many years|years of experience|how did you hear|where did you (find|hear|learn)|referred you|timezone|time zone|country of residence|currently located|currently based|where are you (located|based))\b`)
 	highTierCompanyRE   = regexp.MustCompile(`(?i)(polar|clickhouse|ashby|alpaca|together|elevenlabs|linear|resend|depot|netbird|clipbook|coder)`)
 	nlTierCompanyRE     = regexp.MustCompile(`(?i)(saas\.group|saasgroup|talk360|catawiki|fidamy|greenflux|flexport|nebius)`)
 	hearAboutBoardRE    = regexp.MustCompile(`(?i)website|job board|career platform`)
@@ -74,6 +76,87 @@ func CVFilename(title, company, prefix string) string {
 // or voluntary demographic/EEO field that must never be auto-filled by AI or Playwright.
 func IsManualOnlyField(title string) bool {
 	return legalConsentRE.MatchString(strings.ToLower(strings.TrimSpace(title)))
+}
+
+// IsEssayTitle reports whether a question title looks like an open-ended essay,
+// motivation, cover-letter, or project-story prompt.
+func IsEssayTitle(title string) bool {
+	t := strings.TrimSpace(title)
+	if t == "" || IsManualOnlyField(t) {
+		return false
+	}
+	return essayTitleRE.MatchString(t)
+}
+
+// IsEssayField distinguishes open-ended prose/essay/motivation/project-story fields
+// from deterministic or factual fields (name, email, phone, links, salary, notice,
+// location, timezone, visa/work auth, years of experience, referral, pronouns,
+// booleans, selects/dropdowns with options, and file uploads).
+func IsEssayField(f FormField) bool {
+	if strings.HasPrefix(f.Path, "_systemfield_") {
+		return false
+	}
+	title := strings.TrimSpace(f.Title)
+	if IsManualOnlyField(title) {
+		return false
+	}
+	if len(f.Options) > 0 {
+		return false
+	}
+	ft := strings.ToLower(strings.TrimSpace(f.Type))
+	switch ft {
+	case "boolean", "checkbox", "file", "date", "number", "salary", "phone", "email", "location",
+		"valueselect", "multiselect", "multi_value_single_select", "multi_value_multi_select",
+		"select", "radio", "dropdown", "score":
+		return false
+	}
+	if essayTitleRE.MatchString(title) {
+		return true
+	}
+	if ft == "longtext" || ft == "textarea" || ft == "long_text" {
+		if factualTitleRE.MatchString(title) {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// CountEssayFields computes total, required, and unanswered essay counts for a form schema
+// against the raw saved answers map.
+func CountEssayFields(fields []FormField, rawAnswers map[string]any) (total, required, unanswered int) {
+	isAnswered := func(f FormField) bool {
+		if len(rawAnswers) == 0 {
+			return false
+		}
+		check := func(k string) bool {
+			if k == "" {
+				return false
+			}
+			v, ok := rawAnswers[k]
+			if !ok || v == nil {
+				return false
+			}
+			if s, ok := v.(string); ok {
+				return strings.TrimSpace(s) != ""
+			}
+			return true
+		}
+		return check(f.Path) || check(f.Title)
+	}
+	for _, f := range fields {
+		if !IsEssayField(f) {
+			continue
+		}
+		total++
+		if f.Required {
+			required++
+		}
+		if !isAnswered(f) {
+			unanswered++
+		}
+	}
+	return total, required, unanswered
 }
 
 // CalibratedAnnualSalary computes the calibrated EUR/year salary ask for a company from ApplicantProfile tiers.

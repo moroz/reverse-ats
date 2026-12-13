@@ -29,3 +29,16 @@ maxDescriptionChars = 7000
 
 # File-based batch scoring for an interactive agent session (`triage export` / `import`):
 # provider = "agent"
+
+# Optional strong model + verified career dossiers for on-demand essay drafting
+# (`jobhunt app prepare --essays <id>` or "Draft essays" in the web UI).
+# Any omitted field falls back to the top-level LLM settings above.
+# [essay]
+# provider = "anthropic"
+# model = "claude-opus-4-5"
+# apiKeyEnv = "ANTHROPIC_API_KEY"
+# maxTokens = 8192
+# dossierPaths = [
+#   "../career-dossier.md",
+#   "../extra-verified-facts.md",
+# ]

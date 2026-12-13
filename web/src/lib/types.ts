@@ -81,6 +81,10 @@ export interface ApplicationView {
   notes: string | null;
   hasFormSchema: boolean;
   formFieldCount: number;
+  essayCount: number;
+  requiredEssayCount: number;
+  unansweredEssayCount: number;
+  noAiAttestation?: boolean;
   formFields?: FormField[];
   answers: ResolvedAnswer[];
   answersRaw?: Record<string, unknown>;
@@ -107,11 +111,16 @@ export interface QueueApplicationSummary {
   cvVariant: string | null;
   hasFormSchema: boolean;
   formFieldCount: number;
+  essayCount: number;
+  requiredEssayCount: number;
+  unansweredEssayCount: number;
   answerCount: number;
   hasCoverLetter: boolean;
   hasNotes: boolean;
   updatedAt: string;
 }
+
+export type PrepareMode = "factual" | "essays" | "full";
 
 export type PrepJobState =
   | "available"
@@ -125,6 +134,7 @@ export type PrepJobState =
 
 export interface PrepJobStatus {
   id: number;
+  mode?: PrepareMode;
   state: PrepJobState;
   attempt: number;
   maxAttempts: number;
@@ -136,6 +146,7 @@ export interface PrepJobStatus {
 
 export interface PrepareJobResponse {
   jobId: number;
+  mode?: PrepareMode;
   riverJobId: number;
   state: PrepJobState;
   duplicate: boolean;
@@ -336,6 +347,7 @@ export interface MetaResponse {
   backend: string;
   syncCapable?: boolean;
   prepEnabled?: boolean;
+  essayModel?: string;
   applyEnabled?: boolean;
   cdpUrl?: string;
   browserProfile?: string;

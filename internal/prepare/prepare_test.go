@@ -299,11 +299,11 @@ func TestWorkerPreparesAndPersistsWithSafetyFilters(t *testing.T) {
 		t.Fatalf("unexpected completed status: %+v", doneStatus)
 	}
 
-	// Verify prompt grounding included CV, cover template, and profile.
+	// Verify prompt grounding included CV and profile, and excluded cover template in factual mode.
 	if !strings.Contains(seenUser, "Built distributed SQLite and Go HTTP services") ||
-		!strings.Contains(seenUser, "I build reliable Go backends") ||
+		!strings.Contains(seenSystem, "FACTUAL FIELDS ONLY") ||
 		!strings.Contains(seenSystem, "ZERO FABRICATION") {
-		t.Fatalf("prompt missing expected grounded inputs")
+		t.Fatalf("prompt missing expected grounded factual inputs")
 	}
 
 	// Verify persisted application record in store.Store.
@@ -324,8 +324,15 @@ func TestWorkerPreparesAndPersistsWithSafetyFilters(t *testing.T) {
 	if app.AnswersJSON == nil || json.Unmarshal([]byte(*app.AnswersJSON), &savedAnswers) != nil {
 		t.Fatalf("expected valid answers_json, got %v", app.AnswersJSON)
 	}
-	if savedAnswers["q_why"] == nil || savedAnswers["q_github"] != "https://github.com/janedoe" {
-		t.Fatalf("expected grounded + deterministic answers, got %+v", savedAnswers)
+	if savedAnswers["q_salary"] != "€120,000 gross/year" || savedAnswers["q_github"] != "https://github.com/janedoe" {
+		t.Fatalf("expected grounded factual + deterministic answers, got %+v", savedAnswers)
+	}
+	// Safety invariant: factual mode MUST strip essay fields and cover letters even if LLM returned them!
+	if _, hasEssay := savedAnswers["q_why"]; hasEssay {
+		t.Fatalf("factual mode must strip essay field q_why: %+v", savedAnswers)
+	}
+	if app.CoverLetter != nil && strings.TrimSpace(*app.CoverLetter) != "" {
+		t.Fatalf("factual mode must not save LLM-drafted cover letter, got %q", *app.CoverLetter)
 	}
 	// Safety invariant: consent and PEP fields MUST be stripped!
 	if _, hasConsent := savedAnswers["q_consent"]; hasConsent {
@@ -334,8 +341,8 @@ func TestWorkerPreparesAndPersistsWithSafetyFilters(t *testing.T) {
 	if _, hasPEP := savedAnswers["q_pep"]; hasPEP {
 		t.Fatalf("PEP field must never be saved in answers: %+v", savedAnswers)
 	}
-	if app.Notes == nil || !strings.Contains(*app.Notes, "Politically Exposed Person") {
-		t.Fatalf("expected PEP field recorded in manual fields notes, got %v", app.Notes)
+	if app.Notes == nil || !strings.Contains(*app.Notes, "Politically Exposed Person") || !strings.Contains(*app.Notes, "essay field") {
+		t.Fatalf("expected PEP and skipped essay recorded in notes, got %v", app.Notes)
 	}
 
 	// Re-prepare after completion should enqueue a brand-new job (not blocked by completed state).
@@ -519,5 +526,316 @@ func TestWorkerErrorAndRetryReporting(t *testing.T) {
 	}
 	if !strings.Contains(stAfter.LastError, "timeout") {
 		t.Fatalf("expected prior attempt error recorded in LastError, got %+v", stAfter)
+	}
+}
+
+func TestIsEssayFieldClassification(t *testing.T) {
+	cases := []struct {
+		name string
+		f    apply.FormField
+		want bool
+	}{
+		{"longtext why us", apply.FormField{Path: "q1", Title: "Why Linear?", Type: "LongText", Required: true}, true},
+		{"string why do you", apply.FormField{Path: "q2", Title: "Why do you want to join Acme?", Type: "String"}, true},
+		{"textarea project story", apply.FormField{Path: "q3", Title: "Tell us about a project you're proud of", Type: "textarea"}, true},
+		{"longtext outline experience", apply.FormField{Path: "q4", Title: "Outline your experience with Go and Postgres", Type: "LongText"}, true},
+		{"longtext describe", apply.FormField{Path: "q5", Title: "Describe a hard production incident you debugged", Type: "LongText"}, true},
+		{"cover letter text", apply.FormField{Path: "q6", Title: "Cover Letter", Type: "LongText"}, true},
+		{"cover letter file upload", apply.FormField{Path: "q7", Title: "Cover Letter", Type: "File"}, false},
+		{"salary longtext is factual", apply.FormField{Path: "q8", Title: "What are your salary expectations?", Type: "LongText"}, false},
+		{"notice period longtext is factual", apply.FormField{Path: "q9", Title: "Notice period and earliest start date", Type: "LongText"}, false},
+		{"location timezone longtext is factual", apply.FormField{Path: "q10", Title: "Where are you currently located and what is your timezone?", Type: "LongText"}, false},
+		{"visa sponsorship longtext is factual", apply.FormField{Path: "q11", Title: "Do you require visa sponsorship?", Type: "LongText"}, false},
+		{"years experience longtext is factual", apply.FormField{Path: "q12", Title: "How many years of experience do you have with React?", Type: "LongText"}, false},
+		{"referral longtext is factual", apply.FormField{Path: "q13", Title: "How did you hear about this role?", Type: "LongText"}, false},
+		{"github url", apply.FormField{Path: "q14", Title: "GitHub URL", Type: "String"}, false},
+		{"pronouns", apply.FormField{Path: "q15", Title: "Pronouns", Type: "String"}, false},
+		{"boolean", apply.FormField{Path: "q16", Title: "Are you authorized to work in the EU?", Type: "Boolean"}, false},
+		{"select with options", apply.FormField{Path: "q17", Title: "Why did you pick this location?", Type: "ValueSelect", Options: []string{"Remote", "Hybrid"}}, false},
+		{"privacy consent manual", apply.FormField{Path: "q18", Title: "I agree to the Privacy Policy", Type: "LongText"}, false},
+		{"system field", apply.FormField{Path: "_systemfield_name", Title: "Name", Type: "String"}, false},
+	}
+	for _, tc := range cases {
+		if got := IsEssayField(tc.f); got != tc.want {
+			t.Errorf("%s: IsEssayField(%+v) = %v, want %v", tc.name, tc.f, got, tc.want)
+		}
+	}
+}
+
+func TestPrepareFactualPreservesExistingEssaysAndCoverLetter(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	paths := setupTestWorkspace(t, "http://127.0.0.1:1")
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{{
+		Source:  "ashby",
+		URL:     "https://jobs.ashbyhq.com/acme/22222222-2222-2222-2222-222222222222",
+		Title:   "Senior Go Engineer",
+		Company: "Acme",
+	}})
+
+	// Pre-save a hand-written essay answer and cover letter before factual prep runs.
+	existingCL := "Hand-written cover letter."
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{
+		CoverLetter: &existingCL,
+		Answers: map[string]any{
+			"q_why": "My bespoke essay answer written earlier.",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	llmCalled := false
+	svc := &Service{
+		Store: st,
+		Paths: paths,
+		FetchFormFunc: func(ctx context.Context, rawURL string) (*apply.FormFetchResult, error) {
+			return &apply.FormFetchResult{
+				ResolvedURL: rawURL + "/application",
+				ATS:         "ashby",
+				Schema: &apply.FormSchema{
+					ATS: "ashby",
+					Fields: []apply.FormField{
+						{Path: "q_github", Title: "GitHub URL", Type: "String", Required: false},
+						{Path: "q_why", Title: "Why Acme?", Type: "LongText", Required: true},
+					},
+				},
+			}, nil
+		},
+		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+			llmCalled = true
+			return `{"answers":{"q_why":"LLM overwrite attempt"}}`, nil
+		},
+	}
+
+	res, err := svc.PrepareJobWithOptions(context.Background(), 1, PrepareOptions{Mode: ModeFactual})
+	if err != nil {
+		t.Fatalf("PrepareJobWithOptions(factual): %v", err)
+	}
+	// All factual fields were deterministically resolved -> zero LLM calls needed!
+	if llmCalled {
+		t.Fatalf("expected factual mode to skip LLM when all factual fields resolved deterministically")
+	}
+	if !res.HasCoverLetter {
+		t.Fatalf("expected existing cover letter preserved")
+	}
+	app, _ := st.GetApplication(1)
+	var ans map[string]any
+	_ = json.Unmarshal([]byte(*app.AnswersJSON), &ans)
+	if ans["q_github"] != "https://github.com/janedoe" {
+		t.Fatalf("expected deterministic q_github filled, got %+v", ans)
+	}
+	if ans["q_why"] != "My bespoke essay answer written earlier." {
+		t.Fatalf("expected existing essay preserved, got %+v", ans)
+	}
+	if app.CoverLetter == nil || *app.CoverLetter != existingCL {
+		t.Fatalf("expected existing cover letter preserved in DB, got %v", app.CoverLetter)
+	}
+}
+
+func TestPrepareEssaysLoadsDossiersUsesEssayModelAndMerges(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	paths := setupTestWorkspace(t, "http://127.0.0.1:1")
+	// Write a configured dossier file outside workspace Home + an auto-discovered cv/dossier.md.
+	extDossierDir := t.TempDir()
+	extDossierPath := filepath.Join(extDossierDir, "master-dossier.md")
+	if err := os.WriteFile(extDossierPath, []byte("# Master Dossier\nShipped Go SIP gateway handling 12,000 concurrent calls."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.Home, "cv", "dossier.md"), []byte("# Extra Facts\nMaintained 99.98% uptime across EU clusters."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	llmCfg := `
+provider = "openai"
+model = "fast-mini"
+baseUrl = "http://127.0.0.1:1"
+
+[essay]
+provider = "anthropic"
+model = "claude-opus-4-6"
+maxTokens = 8192
+dossierPaths = ["` + filepath.ToSlash(extDossierPath) + `"]
+`
+	if err := os.WriteFile(filepath.Join(paths.ConfigDir, "llm.toml"), []byte(llmCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{{
+		Source:      "ashby",
+		URL:         "https://jobs.ashbyhq.com/linear/33333333-3333-3333-3333-333333333333",
+		Title:       "Senior Go Engineer",
+		Company:     "Linear",
+		Description: "Build reliable backend systems. Please include a cover letter.",
+	}})
+
+	// Seed factual prep output (cached schema + factual answers, essay left blank).
+	schemaJSON := `{"ats":"ashby","fields":[
+		{"path":"q_github","title":"GitHub URL","type":"String","required":false},
+		{"path":"q_salary","title":"Expected salary","type":"String","required":true},
+		{"path":"q_why","title":"Why Linear?","type":"LongText","required":true},
+		{"path":"q_consent","title":"I agree to the Privacy Policy","type":"Boolean","required":true}
+	]}`
+	ask := "€120,000 gross/year"
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{
+		SalaryAsk:      &ask,
+		FormSchemaJSON: &schemaJSON,
+		Answers: map[string]any{
+			"q_github": "https://github.com/janedoe",
+			"q_salary": "€120,000 gross/year",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenCfg config.LLMConfig
+	var seenSystem, seenUser string
+	svc := &Service{
+		Store: st,
+		Paths: paths,
+		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+			seenCfg = cfg
+			seenSystem = system
+			seenUser = user
+			// LLM returns drafted essay + cover letter, and tries to overwrite factual q_salary + q_consent.
+			return `{
+				"answers": {
+					"q_why": "At my previous company I shipped a Go SIP gateway handling 12,000 concurrent calls at 99.98% uptime.",
+					"q_salary": "€50,000",
+					"q_consent": true
+				},
+				"cover_letter": "Hi team,\n\nI build reliable Go backends and shipped a Go SIP gateway handling 12,000 concurrent calls.\n\nBest,\nJane",
+				"notes": "Grounded in master dossier."
+			}`, nil
+		},
+	}
+
+	res, err := svc.PrepareJobWithOptions(context.Background(), 1, PrepareOptions{Mode: ModeEssays})
+	if err != nil {
+		t.Fatalf("PrepareJobWithOptions(essays): %v", err)
+	}
+	if res.Mode != ModeEssays {
+		t.Fatalf("expected mode=essays, got %q", res.Mode)
+	}
+	if seenCfg.Provider != "anthropic" || seenCfg.Model != "claude-opus-4-6" {
+		t.Fatalf("expected [essay] config anthropic:claude-opus-4-6, got %+v", seenCfg)
+	}
+	if !strings.Contains(seenUser, "12,000 concurrent calls") || !strings.Contains(seenUser, "99.98% uptime") {
+		t.Fatalf("expected both configured and auto-discovered dossier contents in prompt")
+	}
+	if !strings.Contains(seenUser, "I build reliable Go backends") || !strings.Contains(seenSystem, "ANTI-AI-SLOP") {
+		t.Fatalf("expected cover letter template and anti-AI-slop rules in essay prompt")
+	}
+	if !res.HasCoverLetter {
+		t.Fatalf("expected drafted cover letter saved")
+	}
+
+	app, _ := st.GetApplication(1)
+	var ans map[string]any
+	_ = json.Unmarshal([]byte(*app.AnswersJSON), &ans)
+	if ans["q_why"] == nil || !strings.Contains(ans["q_why"].(string), "12,000 concurrent calls") {
+		t.Fatalf("expected drafted essay saved, got %+v", ans)
+	}
+	// Existing factual answers MUST NOT be clobbered by essay pass!
+	if ans["q_github"] != "https://github.com/janedoe" || ans["q_salary"] != "€120,000 gross/year" {
+		t.Fatalf("expected factual answers preserved intact, got %+v", ans)
+	}
+	if _, hasConsent := ans["q_consent"]; hasConsent {
+		t.Fatalf("consent field must still be stripped in essays mode: %+v", ans)
+	}
+}
+
+func TestPrepareNoAIAttestationBlocksEssaysMode(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	paths := setupTestWorkspace(t, "http://127.0.0.1:1")
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{{
+		Source:      "greenhouse",
+		URL:         "https://boards.greenhouse.io/canonical/jobs/123",
+		Title:       "Go Engineer",
+		Company:     "Canonical",
+		Description: "All written answers must be written entirely in your own words without AI.",
+	}})
+
+	schemaJSON := `{"ats":"greenhouse","fields":[
+		{"path":"q_github","title":"GitHub URL","type":"String","required":false},
+		{"path":"q_essay","title":"Why Canonical?","type":"LongText","required":true}
+	]}`
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{
+		FormSchemaJSON: &schemaJSON,
+		Answers:        map[string]any{"q_github": "https://github.com/janedoe"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	llmCalled := false
+	svc := &Service{
+		Store: st,
+		Paths: paths,
+		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+			llmCalled = true
+			return `{"answers":{"q_essay":"should never run"}}`, nil
+		},
+	}
+
+	res, err := svc.PrepareJobWithOptions(context.Background(), 1, PrepareOptions{Mode: ModeEssays})
+	if err != nil {
+		t.Fatalf("PrepareJobWithOptions(essays) with no-AI: %v", err)
+	}
+	if llmCalled {
+		t.Fatalf("expected essays mode to refuse calling LLM when no-AI attestation detected")
+	}
+	if !res.NoAIAttestation || res.HasCoverLetter {
+		t.Fatalf("expected NoAIAttestation=true and HasCoverLetter=false, got %+v", res)
+	}
+	app, _ := st.GetApplication(1)
+	var ans map[string]any
+	_ = json.Unmarshal([]byte(*app.AnswersJSON), &ans)
+	if _, hasEssay := ans["q_essay"]; hasEssay {
+		t.Fatalf("expected essay field blank under no-AI attestation, got %+v", ans)
+	}
+	if ans["q_github"] != "https://github.com/janedoe" {
+		t.Fatalf("expected factual answer preserved, got %+v", ans)
+	}
+}
+
+func TestQueueDistinctModesNotDeduplicatedAgainstEachOther(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	paths := setupTestWorkspace(t, "http://127.0.0.1:1")
+	svc := &Service{Store: st, Paths: paths}
+	q, err := NewQueue(context.Background(), svc, QueueOptions{RiverDBPath: paths.RiverDBPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Stop(context.Background())
+
+	rFactual, err := q.EnqueueMode(context.Background(), 77, ModeFactual)
+	if err != nil || rFactual.Duplicate || rFactual.Mode != ModeFactual {
+		t.Fatalf("unexpected factual enqueue: %+v err=%v", rFactual, err)
+	}
+	rEssays, err := q.EnqueueMode(context.Background(), 77, ModeEssays)
+	if err != nil || rEssays.Duplicate || rEssays.Mode != ModeEssays || rEssays.RiverJobID == rFactual.RiverJobID {
+		t.Fatalf("expected essays enqueue to be distinct from factual, got %+v vs %+v (err=%v)", rEssays, rFactual, err)
+	}
+	rEssaysDup, err := q.EnqueueMode(context.Background(), 77, ModeEssays)
+	if err != nil || !rEssaysDup.Duplicate || rEssaysDup.RiverJobID != rEssays.RiverJobID {
+		t.Fatalf("expected second essays enqueue to deduplicate, got %+v vs %+v (err=%v)", rEssaysDup, rEssays, err)
 	}
 }

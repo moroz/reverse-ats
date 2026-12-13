@@ -121,3 +121,81 @@ func TestLoadSecrets(t *testing.T) {
 		t.Fatalf("env override failed: %q", got)
 	}
 }
+
+func TestLoadLLMEssayConfigAndFallbacks(t *testing.T) {
+	// 1. Full [essay] block with provider switch + dossierPaths.
+	paths := writeConfig(t, "llm.toml", `
+provider = "openai"
+model = "qwen3:14b"
+baseUrl = "http://localhost:11434/v1"
+concurrency = 2
+timeoutMs = 30000
+
+[essay]
+provider = "anthropic"
+model = "claude-opus-4-6"
+apiKeyEnv = "ANTHROPIC_API_KEY"
+maxTokens = 8192
+dossierPaths = ["../career-dossier.md", "../extra-verified-facts.md"]
+`)
+	cfg, err := LoadLLM(paths)
+	if err != nil {
+		t.Fatalf("LoadLLM: %v", err)
+	}
+	if cfg.Essay == nil || len(cfg.Essay.DossierPaths) != 2 || cfg.Essay.DossierPaths[0] != "../career-dossier.md" {
+		t.Fatalf("unexpected essay config: %+v", cfg.Essay)
+	}
+	if got := cfg.EffectiveEssayModelLabel(); got != "claude-opus-4-6" {
+		t.Fatalf("EffectiveEssayModelLabel = %q, want claude-opus-4-6", got)
+	}
+	eff, maxTok := cfg.EffectiveEssayLLM()
+	if eff.Provider != "anthropic" || eff.Model != "claude-opus-4-6" || eff.APIKeyEnv != "ANTHROPIC_API_KEY" || eff.BaseURL != "" || maxTok != 8192 {
+		t.Fatalf("unexpected EffectiveEssayLLM on provider switch: cfg=%+v maxTok=%d", eff, maxTok)
+	}
+
+	// 2. Partial [essay] block inherits top-level provider/baseUrl/apiKeyEnv.
+	paths2 := writeConfig(t, "llm.toml", `
+provider = "openai"
+model = "gpt-4o-mini"
+baseUrl = "https://proxy.example/v1"
+apiKeyEnv = "CUSTOM_KEY"
+
+[essay]
+model = "gpt-5"
+`)
+	cfg2, err := LoadLLM(paths2)
+	if err != nil {
+		t.Fatalf("LoadLLM partial: %v", err)
+	}
+	eff2, maxTok2 := cfg2.EffectiveEssayLLM()
+	if eff2.Provider != "openai" || eff2.Model != "gpt-5" || eff2.BaseURL != "https://proxy.example/v1" || eff2.APIKeyEnv != "CUSTOM_KEY" || maxTok2 != 0 {
+		t.Fatalf("unexpected EffectiveEssayLLM partial inheritance: cfg=%+v maxTok=%d", eff2, maxTok2)
+	}
+
+	// 3. Omitted [essay] falls back completely to top-level config.
+	paths3 := writeConfig(t, "llm.toml", `
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+`)
+	cfg3, err := LoadLLM(paths3)
+	if err != nil {
+		t.Fatalf("LoadLLM without essay: %v", err)
+	}
+	if cfg3.EffectiveEssayModelLabel() != "" {
+		t.Fatalf("expected empty EffectiveEssayModelLabel when [essay] omitted, got %q", cfg3.EffectiveEssayModelLabel())
+	}
+	eff3, _ := cfg3.EffectiveEssayLLM()
+	if eff3.Provider != "anthropic" || eff3.Model != "claude-sonnet-4-5" {
+		t.Fatalf("unexpected fallback EffectiveEssayLLM: %+v", eff3)
+	}
+
+	// 4. Strict unknown-key check still rejects typos inside [essay].
+	pathsBad := writeConfig(t, "llm.toml", `
+provider = "anthropic"
+[essay]
+dossierPath = "../foo.md"
+`)
+	if _, err := LoadLLM(pathsBad); err == nil || !strings.Contains(err.Error(), "essay.dossierPath") {
+		t.Fatalf("expected unknown-key error for essay.dossierPath, got %v", err)
+	}
+}

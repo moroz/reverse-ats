@@ -27,7 +27,8 @@ const KindPrepareApplication = "prepare_application"
 
 // PrepareApplicationArgs is the River job payload for background application preparation.
 type PrepareApplicationArgs struct {
-	JobID int64 `json:"job_id" river:"unique"`
+	JobID int64  `json:"job_id" river:"unique"`
+	Mode  string `json:"mode,omitempty" river:"unique"`
 }
 
 func (PrepareApplicationArgs) Kind() string { return KindPrepareApplication }
@@ -48,7 +49,7 @@ func (PrepareApplicationArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
-// PrepareApplicationWorker executes PrepareApplicationArgs jobs via Service.PrepareJob.
+// PrepareApplicationWorker executes PrepareApplicationArgs jobs via Service.PrepareJobWithOptions.
 type PrepareApplicationWorker struct {
 	river.WorkerDefaults[PrepareApplicationArgs]
 	Service *Service
@@ -56,7 +57,7 @@ type PrepareApplicationWorker struct {
 }
 
 func (w *PrepareApplicationWorker) Timeout(*river.Job[PrepareApplicationArgs]) time.Duration {
-	return 4 * time.Minute
+	return 5 * time.Minute
 }
 
 func (w *PrepareApplicationWorker) Work(ctx context.Context, job *river.Job[PrepareApplicationArgs]) error {
@@ -64,15 +65,21 @@ func (w *PrepareApplicationWorker) Work(ctx context.Context, job *river.Job[Prep
 	if logger == nil {
 		logger = slog.Default()
 	}
+	mode, err := NormalizeMode(job.Args.Mode)
+	if err != nil {
+		return river.JobCancel(err)
+	}
 	logger.Info("starting background application preparation",
 		slog.Int64("job_id", job.Args.JobID),
+		slog.String("mode", mode),
 		slog.Int64("river_job_id", job.ID),
 		slog.Int("attempt", job.Attempt),
 	)
-	res, err := w.Service.PrepareJob(ctx, job.Args.JobID)
+	res, err := w.Service.PrepareJobWithOptions(ctx, job.Args.JobID, PrepareOptions{Mode: mode})
 	if err != nil {
 		logger.Error("background application preparation failed",
 			slog.Int64("job_id", job.Args.JobID),
+			slog.String("mode", mode),
 			slog.Int64("river_job_id", job.ID),
 			slog.Int("attempt", job.Attempt),
 			slog.Any("err", err),
@@ -84,6 +91,7 @@ func (w *PrepareApplicationWorker) Work(ctx context.Context, job *river.Job[Prep
 	}
 	logger.Info("completed background application preparation",
 		slog.Int64("job_id", job.Args.JobID),
+		slog.String("mode", mode),
 		slog.Int64("river_job_id", job.ID),
 		slog.Bool("closed", res.Closed),
 		slog.Int("answers", res.AnswerCount),
@@ -95,6 +103,7 @@ func (w *PrepareApplicationWorker) Work(ctx context.Context, job *river.Job[Prep
 // PrepJobStatus is the API view of a River preparation job for a given tracker job.
 type PrepJobStatus struct {
 	ID          int64   `json:"id"`
+	Mode        string  `json:"mode,omitempty"`
 	State       string  `json:"state"`
 	Attempt     int     `json:"attempt"`
 	MaxAttempts int     `json:"maxAttempts"`
@@ -107,6 +116,7 @@ type PrepJobStatus struct {
 // EnqueueResult is returned when enqueuing a job preparation task.
 type EnqueueResult struct {
 	JobID      int64          `json:"jobId"`
+	Mode       string         `json:"mode,omitempty"`
 	RiverJobID int64          `json:"riverJobId"`
 	State      string         `json:"state"`
 	Duplicate  bool           `json:"duplicate"`
@@ -290,13 +300,24 @@ func (q *Queue) Stop(ctx context.Context) error {
 	return closeErr
 }
 
-// Enqueue enqueues a PrepareApplicationArgs job in River, deduplicating if already active.
-// If an existing job is waiting in retryable backoff, it is promoted to run immediately.
+// Enqueue enqueues a default factual-mode PrepareApplicationArgs job in River.
 func (q *Queue) Enqueue(ctx context.Context, jobID int64) (*EnqueueResult, error) {
+	return q.EnqueueMode(ctx, jobID, ModeFactual)
+}
+
+// EnqueueMode enqueues a PrepareApplicationArgs job in River for the given mode
+// ("factual", "essays", or "full"), deduplicating if an active job with the same
+// (jobID, mode) already exists. If an existing job is waiting in retryable backoff,
+// it is promoted to run immediately.
+func (q *Queue) EnqueueMode(ctx context.Context, jobID int64, mode string) (*EnqueueResult, error) {
 	if q == nil || q.client == nil {
 		return nil, errors.New("prepare queue is not initialized")
 	}
-	res, err := q.client.Insert(ctx, PrepareApplicationArgs{JobID: jobID}, nil)
+	normMode, err := NormalizeMode(mode)
+	if err != nil {
+		return nil, err
+	}
+	res, err := q.client.Insert(ctx, PrepareApplicationArgs{JobID: jobID, Mode: normMode}, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +330,7 @@ func (q *Queue) Enqueue(ctx context.Context, jobID int64) (*EnqueueResult, error
 	status := toPrepJobStatus(row)
 	return &EnqueueResult{
 		JobID:      jobID,
+		Mode:       normMode,
 		RiverJobID: row.ID,
 		State:      string(row.State),
 		Duplicate:  res.UniqueSkippedAsDuplicate,
@@ -385,8 +407,16 @@ func toPrepJobStatus(row *rivertype.JobRow) *PrepJobStatus {
 	if row == nil {
 		return nil
 	}
+	mode := ModeFactual
+	var args PrepareApplicationArgs
+	if err := json.Unmarshal(row.EncodedArgs, &args); err == nil {
+		if m, mErr := NormalizeMode(args.Mode); mErr == nil {
+			mode = m
+		}
+	}
 	st := &PrepJobStatus{
 		ID:          row.ID,
+		Mode:        mode,
 		State:       string(row.State),
 		Attempt:     row.Attempt,
 		MaxAttempts: row.MaxAttempts,

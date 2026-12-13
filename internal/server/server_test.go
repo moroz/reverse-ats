@@ -365,10 +365,13 @@ func TestQueueEndpointsAndMetadata(t *testing.T) {
 	if qResp.Items[0].DetectedATS == nil || *qResp.Items[0].DetectedATS != "greenhouse" || qResp.Items[0].Ready {
 		t.Fatalf("unexpected item[0] metadata: %+v", qResp.Items[0])
 	}
-	// Alpha (#1) should carry application summary with form schema + 1 answer + salary ask + email alias + ready=true.
+	// Alpha (#1) should carry application summary with form schema + 1 answer + essay counts + salary ask + email alias + ready=true.
 	it1 := qResp.Items[1]
 	if !it1.Ready || it1.Application == nil || !it1.Application.HasFormSchema || it1.Application.FormFieldCount != 2 || it1.Application.AnswerCount != 1 {
 		t.Fatalf("unexpected item[1] application summary: %+v", it1.Application)
+	}
+	if it1.Application.EssayCount != 1 || it1.Application.RequiredEssayCount != 1 || it1.Application.UnansweredEssayCount != 0 {
+		t.Fatalf("expected essayCount=1 requiredEssayCount=1 unansweredEssayCount=0 on Alpha, got %+v", it1.Application)
 	}
 	if it1.EffectiveURL == nil || *it1.EffectiveURL != applyURL {
 		t.Fatalf("expected effectiveUrl=%q, got %v", applyURL, it1.EffectiveURL)
@@ -489,6 +492,10 @@ nl = 95000
 	}
 	if err := os.WriteFile(filepath.Join(cfgDir, "llm.toml"), []byte(`provider = "openai"
 model = "mock-model"
+
+[essay]
+provider = "anthropic"
+model = "claude-opus-4-6"
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -512,13 +519,17 @@ model = "mock-model"
 				Schema: &apply.FormSchema{
 					ATS: "ashby",
 					Fields: []apply.FormField{
+						{Path: "q_salary", Title: "Expected salary", Type: "String", Required: true},
 						{Path: "q_why", Title: "Why Linear?", Type: "LongText", Required: true},
 					},
 				},
 			}, nil
 		},
 		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
-			return `{"salary_ask":"€120,000 gross/year","email_alias":"linear@example.dev","answers":{"q_why":"Strong Go background."},"notes":"Ready."}`, nil
+			if cfg.Model == "claude-opus-4-6" {
+				return `{"answers":{"q_why":"Strong Go background."},"notes":"Drafted essay."}`, nil
+			}
+			return `{"salary_ask":"€120,000 gross/year","email_alias":"linear@example.dev","answers":{"q_salary":"€120,000 gross/year","q_why":"Should be stripped in factual mode"},"notes":"Factual ready."}`, nil
 		},
 	}
 
@@ -552,8 +563,29 @@ model = "mock-model"
 		return rec
 	}
 
-	// 1. POST /api/jobs/1/prepare enqueues job (202 Accepted).
-	rec := doReq(http.MethodPost, "/api/jobs/1/prepare")
+	// 0. GET /api/meta exposes configured essayModel.
+	rec := doReq(http.MethodGet, "/api/meta")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/meta status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var metaResp struct {
+		EssayModel string `json:"essayModel"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &metaResp); err != nil {
+		t.Fatal(err)
+	}
+	if metaResp.EssayModel != "claude-opus-4-6" {
+		t.Fatalf("expected essayModel=claude-opus-4-6 on /api/meta, got %+v", metaResp)
+	}
+
+	// 0b. Invalid prepare mode returns 400.
+	rec = doReq(http.MethodPost, "/api/jobs/1/prepare?mode=bogus")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid mode, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1. POST /api/jobs/1/prepare defaults to factual mode (202 Accepted).
+	rec = doReq(http.MethodPost, "/api/jobs/1/prepare")
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("POST /api/jobs/1/prepare status=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -561,7 +593,7 @@ model = "mock-model"
 	if err := json.Unmarshal(rec.Body.Bytes(), &enq1); err != nil {
 		t.Fatal(err)
 	}
-	if enq1.JobID != 1 || enq1.RiverJobID <= 0 || enq1.Duplicate {
+	if enq1.JobID != 1 || enq1.Mode != prepare.ModeFactual || enq1.RiverJobID <= 0 || enq1.Duplicate {
 		t.Fatalf("unexpected first enqueue response: %+v", enq1)
 	}
 
@@ -589,11 +621,11 @@ model = "mock-model"
 	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
 		t.Fatal(err)
 	}
-	if len(qResp.Items) != 1 || qResp.Items[0].PrepJob == nil || qResp.Items[0].PrepJob.ID != enq1.RiverJobID {
-		t.Fatalf("expected prepJob on /api/queue item, got %+v", qResp.Items)
+	if len(qResp.Items) != 1 || qResp.Items[0].PrepJob == nil || qResp.Items[0].PrepJob.ID != enq1.RiverJobID || qResp.Items[0].PrepJob.Mode != prepare.ModeFactual {
+		t.Fatalf("expected factual prepJob on /api/queue item, got %+v", qResp.Items)
 	}
 
-	// 4. Release worker and poll GET /api/jobs/1 until completed & application persisted.
+	// 4. Release worker and poll GET /api/jobs/1 until factual prep completes (leaving essay unanswered).
 	close(releaseWorker)
 	deadline := time.Now().Add(5 * time.Second)
 	var finalDetail JobDetailView
@@ -611,10 +643,70 @@ model = "mock-model"
 		time.Sleep(40 * time.Millisecond)
 	}
 	if finalDetail.PrepJob == nil || finalDetail.PrepJob.State != "completed" {
-		t.Fatalf("expected completed prepJob on detail, got %+v", finalDetail.PrepJob)
+		t.Fatalf("expected completed factual prepJob on detail, got %+v", finalDetail.PrepJob)
 	}
 	if finalDetail.Application == nil || finalDetail.Application.SalaryAsk == nil || *finalDetail.Application.SalaryAsk != "€120,000 gross/year" || len(finalDetail.Application.Answers) != 1 {
-		t.Fatalf("expected prepared application answers persisted, got %+v", finalDetail.Application)
+		t.Fatalf("expected factual answer persisted without essay, got %+v", finalDetail.Application)
+	}
+	if finalDetail.Application.RequiredEssayCount != 1 || finalDetail.Application.UnansweredEssayCount != 1 {
+		t.Fatalf("expected 1 required/unanswered essay after factual prep, got %+v", finalDetail.Application)
+	}
+
+	// Verify /api/queue exposes requiredEssayCount=1 and unansweredEssayCount=1.
+	rec = doReq(http.MethodGet, "/api/queue")
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if qResp.Items[0].Application == nil || qResp.Items[0].Application.RequiredEssayCount != 1 || qResp.Items[0].Application.UnansweredEssayCount != 1 {
+		t.Fatalf("expected queue essay counts (1/1), got %+v", qResp.Items[0].Application)
+	}
+
+	// 5. POST /api/jobs/1/prepare?mode=essays enqueues strong-model essay drafting and fills q_why.
+	rec = doReq(http.MethodPost, "/api/jobs/1/prepare?mode=essays")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/jobs/1/prepare?mode=essays status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var enqEssays prepare.EnqueueResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &enqEssays); err != nil {
+		t.Fatal(err)
+	}
+	if enqEssays.Mode != prepare.ModeEssays || enqEssays.RiverJobID == enq1.RiverJobID {
+		t.Fatalf("unexpected essays enqueue response: %+v", enqEssays)
+	}
+
+	// 5b. JSON body {"mode":"essays"} while essays job is active or completed is accepted cleanly.
+	reqBody := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4321/api/jobs/1/prepare", strings.NewReader(`{"mode":"essays"}`))
+	reqBody.Host = "127.0.0.1:4321"
+	reqBody.Header.Set("Content-Type", "application/json")
+	recBody := httptest.NewRecorder()
+	h.ServeHTTP(recBody, reqBody)
+	if recBody.Code != http.StatusOK && recBody.Code != http.StatusAccepted {
+		t.Fatalf("POST JSON body mode=essays status=%d body=%s", recBody.Code, recBody.Body.String())
+	}
+	var enqBody prepare.EnqueueResult
+	if err := json.Unmarshal(recBody.Body.Bytes(), &enqBody); err != nil {
+		t.Fatal(err)
+	}
+	if enqBody.Mode != prepare.ModeEssays {
+		t.Fatalf("expected mode=essays from JSON body, got %+v", enqBody)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rec = doReq(http.MethodGet, "/api/jobs/1")
+		if err := json.Unmarshal(rec.Body.Bytes(), &finalDetail); err != nil {
+			t.Fatal(err)
+		}
+		if finalDetail.PrepJob != nil && finalDetail.PrepJob.ID == enqBody.RiverJobID && finalDetail.PrepJob.State == "completed" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if finalDetail.PrepJob == nil || finalDetail.PrepJob.ID != enqBody.RiverJobID || finalDetail.PrepJob.State != "completed" || finalDetail.PrepJob.Mode != prepare.ModeEssays {
+		t.Fatalf("expected completed essays prepJob, got %+v", finalDetail.PrepJob)
+	}
+	if len(finalDetail.Application.Answers) != 2 || finalDetail.Application.UnansweredEssayCount != 0 {
+		t.Fatalf("expected both factual + essay answers persisted and unansweredEssayCount=0, got %+v", finalDetail.Application)
 	}
 }
 

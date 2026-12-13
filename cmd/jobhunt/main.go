@@ -80,7 +80,8 @@ CRM & Web UI
   note <id> <text...>
   app show <id> [--json]
   app set <id> [--apply-url U] [--ats T] [--email E] [--salary S] [--cv C] [--notes N] [--cover-letter-file F] [--answers-json F|-] [--schema-json F|-] [--answer K=V]
-  app prepare <id...> [--json]      fetch live ATS form & draft grounded application answers synchronously using config/llm.toml
+  app prepare [--essays | --mode factual|essays|full] <id | next> [...] [--json]
+                                    fetch live ATS form & prepare factual fields (default) or draft essays with [essay] model + dossiers
   app list [--json]
   stats [--json]
 
@@ -1367,11 +1368,24 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	case "prepare":
 		fs := flag.NewFlagSet("app prepare", flag.ContinueOnError)
 		asJSON := fs.Bool("json", false, "output JSON")
+		essaysFlag := fs.Bool("essays", false, "draft open-ended essay answers using the [essay] strong model and career dossiers")
+		modeFlag := fs.String("mode", "", "preparation mode: factual (default), essays, or full")
 		if err := parseFlexibleFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: jobhunt app prepare <id | next> [...] [--json]")
+			return errors.New("usage: jobhunt app prepare [--essays | --mode factual|essays|full] <id | next> [...] [--json]")
+		}
+		if *essaysFlag && strings.TrimSpace(*modeFlag) != "" {
+			return errors.New("cannot combine --essays and --mode")
+		}
+		rawMode := *modeFlag
+		if *essaysFlag {
+			rawMode = prepare.ModeEssays
+		}
+		mode, err := prepare.NormalizeMode(rawMode)
+		if err != nil {
+			return err
 		}
 		ids := make([]int64, 0, fs.NArg())
 		for _, raw := range fs.Args() {
@@ -1397,9 +1411,9 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		results := make([]*prepare.PrepareResult, 0, len(ids))
 		for i, id := range ids {
 			if !*asJSON {
-				fmt.Fprintf(os.Stderr, "[%d/%d] Preparing job #%d...\n", i+1, len(ids), id)
+				fmt.Fprintf(os.Stderr, "[%d/%d] Preparing job #%d (mode=%s)...\n", i+1, len(ids), id, mode)
 			}
-			res, err := svc.PrepareJob(ctx, id)
+			res, err := svc.PrepareJobWithOptions(ctx, id, prepare.PrepareOptions{Mode: mode})
 			if err != nil {
 				return fmt.Errorf("prepare job #%d: %w", id, err)
 			}
@@ -1408,8 +1422,8 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 				if res.Closed {
 					fmt.Printf("#%d %s — %s: CLOSED (%s)\n", res.JobID, res.Company, res.Title, res.ClosedReason)
 				} else {
-					fmt.Printf("#%d %s — %s (%s): %d answer(s), ask=%q, alias=%s, manual=%d\n",
-						res.JobID, res.Company, res.Title, res.ATSType, res.AnswerCount, res.SalaryAsk, res.EmailAlias, len(res.ManualFields))
+					fmt.Printf("#%d %s — %s (%s, mode=%s, model=%s): %d answer(s), ask=%q, alias=%s, manual=%d\n",
+						res.JobID, res.Company, res.Title, res.ATSType, res.Mode, res.Model, res.AnswerCount, res.SalaryAsk, res.EmailAlias, len(res.ManualFields))
 					if res.NoAIAttestation {
 						fmt.Println("  ! strict no-AI attestation detected — essay fields left blank for manual writing")
 					}

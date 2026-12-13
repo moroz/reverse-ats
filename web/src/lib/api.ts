@@ -12,6 +12,7 @@ import type {
   MetaResponse,
   PipelineResponse,
   PrepareJobResponse,
+  PrepareMode,
   QueueResponse,
   StatsResponse,
   Status,
@@ -53,7 +54,11 @@ export const api = {
     call<InboxScanResponse>("/api/inbox/scan", { method: "POST", body: JSON.stringify(opts) }),
   reclassifyInbox: () => call<InboxReclassifyResponse>("/api/inbox/reclassify", { method: "POST" }),
   job: (id: number) => call<JobDetailView>(`/api/jobs/${id}`),
-  prepareJob: (id: number) => call<PrepareJobResponse>(`/api/jobs/${id}/prepare`, { method: "POST" }),
+  prepareJob: (id: number, mode: PrepareMode = "factual") =>
+    call<PrepareJobResponse>(`/api/jobs/${id}/prepare`, {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    }),
   applyJob: (id: number) => call<ApplyStageResult>(`/api/jobs/${id}/apply`, { method: "POST" }),
   ensureCvPath: (id: number) => call<JobCVPathResponse>(`/api/jobs/${id}/cv-path`, { method: "POST" }),
   upsertApplication: (id: number, patch: ApplicationPatch) =>

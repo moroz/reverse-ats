@@ -120,16 +120,90 @@ func (p Profile) EffectiveCVPrefix() string {
 	return "CV"
 }
 
+// EssayConfig configures an optional stronger model and career dossiers used for
+// on-demand open-ended essay drafting (`jobhunt app prepare --essays` / "Draft essays").
+// Any omitted provider/model/endpoint field falls back to the top-level LLMConfig.
+type EssayConfig struct {
+	Provider     string   `toml:"provider"`
+	Harness      string   `toml:"harness"`
+	Model        string   `toml:"model"`
+	BaseURL      string   `toml:"baseUrl"`
+	APIKeyEnv    string   `toml:"apiKeyEnv"`
+	Command      []string `toml:"command"`
+	MaxTokens    int      `toml:"maxTokens"`
+	TimeoutMs    int      `toml:"timeoutMs"`
+	DossierPaths []string `toml:"dossierPaths"`
+}
+
 type LLMConfig struct {
-	Provider            string   `toml:"provider"` // harness | claude | agy | codex | anthropic | openai | command | agent
-	Harness             string   `toml:"harness"`  // auto | claude | agy | codex (used when provider = "harness")
-	Model               string   `toml:"model"`
-	BaseURL             string   `toml:"baseUrl"`
-	APIKeyEnv           string   `toml:"apiKeyEnv"`
-	Command             []string `toml:"command"`
-	Concurrency         int      `toml:"concurrency"`
-	MaxDescriptionChars int      `toml:"maxDescriptionChars"`
-	TimeoutMs           int      `toml:"timeoutMs"`
+	Provider            string       `toml:"provider"` // harness | claude | agy | codex | anthropic | openai | command | agent
+	Harness             string       `toml:"harness"`  // auto | claude | agy | codex (used when provider = "harness")
+	Model               string       `toml:"model"`
+	BaseURL             string       `toml:"baseUrl"`
+	APIKeyEnv           string       `toml:"apiKeyEnv"`
+	Command             []string     `toml:"command"`
+	Concurrency         int          `toml:"concurrency"`
+	MaxDescriptionChars int          `toml:"maxDescriptionChars"`
+	TimeoutMs           int          `toml:"timeoutMs"`
+	Essay               *EssayConfig `toml:"essay"`
+}
+
+// EffectiveEssayLLM resolves the LLMConfig and optional maxTokens for essay drafting,
+// falling back to the top-level LLMConfig whenever [essay] fields are omitted.
+func (c LLMConfig) EffectiveEssayLLM() (LLMConfig, int) {
+	out := c
+	out.Essay = nil
+	if c.Essay == nil {
+		return out, 0
+	}
+	e := c.Essay
+	essayProv := strings.TrimSpace(e.Provider)
+	topProv := strings.TrimSpace(c.Provider)
+	if essayProv != "" && !strings.EqualFold(essayProv, topProv) {
+		// Switching providers: do not carry over provider-specific defaults from top-level config.
+		out.Provider = essayProv
+		out.Harness = ""
+		out.Model = ""
+		out.BaseURL = ""
+		out.APIKeyEnv = ""
+		out.Command = nil
+	} else if essayProv != "" {
+		out.Provider = essayProv
+	}
+	if v := strings.TrimSpace(e.Harness); v != "" {
+		out.Harness = v
+	}
+	if v := strings.TrimSpace(e.Model); v != "" {
+		out.Model = v
+	}
+	if v := strings.TrimSpace(e.BaseURL); v != "" {
+		out.BaseURL = v
+	}
+	if v := strings.TrimSpace(e.APIKeyEnv); v != "" {
+		out.APIKeyEnv = v
+	}
+	if len(e.Command) > 0 {
+		out.Command = append([]string(nil), e.Command...)
+	}
+	if e.TimeoutMs > 0 {
+		out.TimeoutMs = e.TimeoutMs
+	}
+	return out, e.MaxTokens
+}
+
+// EffectiveEssayModelLabel returns the configured [essay] model (or provider if only provider is set),
+// or "" when no [essay] override is configured.
+func (c LLMConfig) EffectiveEssayModelLabel() string {
+	if c.Essay == nil {
+		return ""
+	}
+	if m := strings.TrimSpace(c.Essay.Model); m != "" {
+		return m
+	}
+	if p := strings.TrimSpace(c.Essay.Provider); p != "" {
+		return p
+	}
+	return ""
 }
 
 type InboxConfig struct {
@@ -265,6 +339,12 @@ func loadOptional[T any](paths Paths, name string) (T, error) {
 
 func LoadLLM(paths Paths) (LLMConfig, error) {
 	return LoadConfigFile[LLMConfig](paths, "llm")
+}
+
+// LoadLLMOptional returns an empty LLMConfig when config/llm.toml does not exist,
+// while still failing on malformed or unconverted config files.
+func LoadLLMOptional(paths Paths) (LLMConfig, error) {
+	return loadOptional[LLMConfig](paths, "llm")
 }
 
 func LoadInbox(paths Paths) (InboxConfig, error) {
