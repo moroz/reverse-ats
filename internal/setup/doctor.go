@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/moroz/reverse-ats/internal/apply"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/secrets"
 )
@@ -99,6 +100,24 @@ func RunDoctor(paths config.Paths, expectedHarnesses []Harness) DoctorReport {
 			Status:   StatusWarn,
 			Detail:   "not found on PATH (optional task runner)",
 			Hint:     "curl https://mise.run | sh && mise trust",
+		})
+	}
+
+	// 2b. typst compiler check (optional — used for cover letter PDF generation).
+	if typstBin, err := apply.FindTypst(paths); err == nil {
+		rep.Checks = append(rep.Checks, CheckResult{
+			Category: "toolchain",
+			Name:     "typst",
+			Status:   StatusOK,
+			Detail:   typstBin,
+		})
+	} else {
+		rep.Checks = append(rep.Checks, CheckResult{
+			Category: "toolchain",
+			Name:     "typst",
+			Status:   StatusWarn,
+			Detail:   "not found (optional — compiles cover letters to PDF)",
+			Hint:     "mise use typst@latest",
 		})
 	}
 

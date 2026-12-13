@@ -208,15 +208,19 @@ export function QueueView({
         const mode = item.prepJob?.mode ?? prevEntry?.mode;
         if (item.prepJob?.state === "completed") {
           toast(
-            mode === "essays"
-              ? `Drafted essays for #${item.id} ${item.company}`
-              : `Prepared factual fields for #${item.id} ${item.company}`,
+            mode === "cover_letter"
+              ? `Drafted cover letter for #${item.id} ${item.company}`
+              : mode === "essays"
+                ? `Drafted essays for #${item.id} ${item.company}`
+                : `Prepared factual fields for #${item.id} ${item.company}`,
           );
         } else if (isPrepJobFailed(item.prepJob)) {
           toast(
-            mode === "essays"
-              ? `Essay drafting failed for #${item.id} ${item.company}`
-              : `Factual prep failed for #${item.id} ${item.company}`,
+            mode === "cover_letter"
+              ? `Cover letter drafting failed for #${item.id} ${item.company}`
+              : mode === "essays"
+                ? `Essay drafting failed for #${item.id} ${item.company}`
+                : `Factual prep failed for #${item.id} ${item.company}`,
             "error",
           );
         }
@@ -384,9 +388,11 @@ export function QueueView({
           toast(`#${job.id} ${job.company} is already ${res.state}`);
         } else {
           toast(
-            mode === "essays"
-              ? `Queued essay drafting for #${job.id} ${job.company}`
-              : `Queued factual prep for #${job.id} ${job.company}`,
+            mode === "cover_letter"
+              ? `Queued cover letter drafting for #${job.id} ${job.company}`
+              : mode === "essays"
+                ? `Queued essay drafting for #${job.id} ${job.company}`
+                : `Queued factual prep for #${job.id} ${job.company}`,
           );
         }
         refresh();
@@ -420,6 +426,18 @@ export function QueueView({
       try {
         const res = await api.ensureCvPath(jobId);
         await copyText(res.path, "CV path");
+      } catch (e) {
+        toast((e as Error).message, "error");
+      }
+    },
+    [copyText, toast],
+  );
+
+  const copyCoverLetterPdfPath = useCallback(
+    async (jobId: number) => {
+      try {
+        const res = await api.ensureCoverLetterPdfPath(jobId);
+        await copyText(res.path, "cover letter PDF path");
       } catch (e) {
         toast((e as Error).message, "error");
       }
@@ -975,6 +993,18 @@ export function QueueView({
                         </button>
                       )}
 
+                      {(app?.hasCoverLetter || app?.hasCoverLetterPdfSource) && (
+                        <button
+                          type="button"
+                          onClick={() => copyCoverLetterPdfPath(item.id)}
+                          className="inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                          title="Compile cover letter PDF and copy full absolute path for file picker"
+                        >
+                          Cover PDF
+                          <Copy className="size-2.5" aria-hidden />
+                        </button>
+                      )}
+
                       {!app && !item.prepJob && (
                         <span className="text-[11px] text-muted-foreground/75">Not prepped yet</span>
                       )}
@@ -1043,9 +1073,11 @@ export function QueueView({
                             </TooltipTrigger>
                             <TooltipContent>
                               {prepActive && !prepRetryable
-                                ? item.prepJob?.mode === "essays"
-                                  ? `Essay drafting ${item.prepJob?.state}…`
-                                  : `Factual prep ${item.prepJob?.state}…`
+                                ? item.prepJob?.mode === "cover_letter"
+                                  ? `Cover letter drafting ${item.prepJob?.state}…`
+                                  : item.prepJob?.mode === "essays"
+                                    ? `Essay drafting ${item.prepJob?.state}…`
+                                    : `Factual prep ${item.prepJob?.state}…`
                                 : prepFailed || prepRetryable
                                   ? "Retry preparation"
                                   : item.application

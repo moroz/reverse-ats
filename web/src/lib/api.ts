@@ -6,6 +6,7 @@ import type {
   InboxItemView,
   InboxReclassifyResponse,
   InboxScanResponse,
+  JobCoverLetterPDFResponse,
   JobCVPathResponse,
   JobDetailView,
   JobsPageResponse,
@@ -54,13 +55,18 @@ export const api = {
     call<InboxScanResponse>("/api/inbox/scan", { method: "POST", body: JSON.stringify(opts) }),
   reclassifyInbox: () => call<InboxReclassifyResponse>("/api/inbox/reclassify", { method: "POST" }),
   job: (id: number) => call<JobDetailView>(`/api/jobs/${id}`),
-  prepareJob: (id: number, mode: PrepareMode = "factual") =>
-    call<PrepareJobResponse>(`/api/jobs/${id}/prepare`, {
+  prepareJob: (id: number, modeOrOpts: PrepareMode | { mode?: PrepareMode } = "factual") => {
+    const mode = typeof modeOrOpts === "string" ? modeOrOpts : (modeOrOpts.mode ?? "factual");
+    return call<PrepareJobResponse>(`/api/jobs/${id}/prepare`, {
       method: "POST",
       body: JSON.stringify({ mode }),
-    }),
+    });
+  },
   applyJob: (id: number) => call<ApplyStageResult>(`/api/jobs/${id}/apply`, { method: "POST" }),
   ensureCvPath: (id: number) => call<JobCVPathResponse>(`/api/jobs/${id}/cv-path`, { method: "POST" }),
+  ensureCoverLetterPdfPath: (id: number) =>
+    call<JobCoverLetterPDFResponse>(`/api/jobs/${id}/cover-letter-pdf`, { method: "POST" }),
+  coverLetterPdfUrl: (id: number) => `/api/jobs/${id}/cover-letter-pdf`,
   upsertApplication: (id: number, patch: ApplicationPatch) =>
     call<JobDetailView>(`/api/jobs/${id}/application`, { method: "PUT", body: JSON.stringify(patch) }),
   setStatus: (id: number, status: Status, note?: string) =>

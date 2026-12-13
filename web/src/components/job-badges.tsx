@@ -182,6 +182,7 @@ export function EssayCountBadge({
 export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined }) {
   if (!job) return null;
   const isEssays = job.mode === "essays";
+  const isCoverLetter = job.mode === "cover_letter";
 
   if (job.state === "running") {
     return (
@@ -190,7 +191,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-blue-500/40 bg-blue-500/12 px-1.5 font-medium text-blue-700 dark:text-blue-300"
       >
         <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
-        {isEssays ? "Drafting essays…" : "Preparing factual…"}
+        {isCoverLetter ? "Drafting cover letter…" : isEssays ? "Drafting essays…" : "Preparing factual…"}
       </Badge>
     );
   }
@@ -202,7 +203,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-violet-500/35 bg-violet-500/10 px-1.5 font-medium text-violet-700 dark:text-violet-300"
       >
         <Clock className="mr-1 size-3" aria-hidden />
-        {isEssays ? "Essays queued" : "Factual queued"}
+        {isCoverLetter ? "Cover letter queued" : isEssays ? "Essays queued" : "Factual queued"}
       </Badge>
     );
   }
@@ -214,9 +215,11 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-medium text-amber-800 dark:text-amber-300"
       >
         <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
-        {isEssays
-          ? `Retrying essays (${job.attempt}/${job.maxAttempts})`
-          : `Retrying (${job.attempt}/${job.maxAttempts})`}
+        {isCoverLetter
+          ? `Retrying cover letter (${job.attempt}/${job.maxAttempts})`
+          : isEssays
+            ? `Retrying essays (${job.attempt}/${job.maxAttempts})`
+            : `Retrying (${job.attempt}/${job.maxAttempts})`}
       </Badge>
     );
     if (!job.lastError) return badge;
@@ -235,7 +238,7 @@ export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined })
         className="rounded-md border-rose-500/40 bg-rose-500/12 px-1.5 font-medium text-rose-700 dark:text-rose-300"
       >
         <AlertCircle className="mr-1 size-3" aria-hidden />
-        {isEssays ? "Essays failed" : "Prep failed"}
+        {isCoverLetter ? "Cover letter failed" : isEssays ? "Essays failed" : "Prep failed"}
       </Badge>
     );
     if (!job.lastError) return badge;

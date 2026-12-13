@@ -306,7 +306,7 @@ func (q *Queue) Enqueue(ctx context.Context, jobID int64) (*EnqueueResult, error
 }
 
 // EnqueueMode enqueues a PrepareApplicationArgs job in River for the given mode
-// ("factual", "essays", or "full"), deduplicating if an active job with the same
+// ("factual", "essays", "cover_letter", or "full"), deduplicating if an active job with the same
 // (jobID, mode) already exists. If an existing job is waiting in retryable backoff,
 // it is promoted to run immediately.
 func (q *Queue) EnqueueMode(ctx context.Context, jobID int64, mode string) (*EnqueueResult, error) {

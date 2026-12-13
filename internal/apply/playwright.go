@@ -51,7 +51,16 @@ var (
 	locationsRE    = regexp.MustCompile(`(?i)^locations`)
 	requiredTagRE  = regexp.MustCompile(`(?i)\s*\*?\s*Required\b`)
 	wsCollapseRE   = regexp.MustCompile(`\s+`)
+	coverLabelRE   = regexp.MustCompile(`(?i)\b(cover|motivation(?:al)?)\b`)
 )
+
+func isCoverLetterLabel(s string) bool {
+	low := strings.ToLower(strings.TrimSpace(s))
+	if low == "" {
+		return false
+	}
+	return coverLabelRE.MatchString(low)
+}
 
 func isSubmittedConfirmation(currentURL, initialURL, bodyText string) bool {
 	if submittedRE.MatchString(bodyText) {
@@ -232,6 +241,10 @@ func LoadTargets(ctx context.Context, st *store.Store, prof config.ApplicantProf
 		if app != nil && app.SalaryAsk != nil {
 			salaryAsk = *app.SalaryAsk
 		}
+		coverLetter := ""
+		if app != nil && app.CoverLetter != nil {
+			coverLetter = strings.TrimSpace(*app.CoverLetter)
+		}
 		answers := make(map[string]any)
 		if app != nil && app.AnswersJSON != nil && strings.TrimSpace(*app.AnswersJSON) != "" {
 			_ = json.Unmarshal([]byte(*app.AnswersJSON), &answers)
@@ -279,6 +292,7 @@ func LoadTargets(ctx context.Context, st *store.Store, prof config.ApplicantProf
 			EmailAlias:     email,
 			SalaryAsk:      salaryAsk,
 			CVFilename:     CVFilename(detail.Title, detail.Company, cvPrefix),
+			CoverLetter:    coverLetter,
 			CurrentCompany: prof.CurrentCompany,
 			PreferredLocs:  prof.PreferredLocations,
 			CustomAnswers:  answers,
@@ -353,12 +367,28 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 	}
 	defer os.RemoveAll(tmpDir)
 
+	coverLetterWarnings := make(map[int64]string)
 	for i := range targets {
 		dst := filepath.Join(tmpDir, targets[i].CVFilename)
 		if err := copyFile(srcCV, dst); err != nil {
 			return nil, fmt.Errorf("prepare ephemeral CV copy: %w", err)
 		}
 		targets[i].CVPath = dst
+
+		if HasCoverLetterSource(paths, targets[i].Company, targets[i].CoverLetter) {
+			clPath, clFilename, _, clErr := MaterializeCoverLetterPDF(paths, prof, CoverLetterPDFRequest{
+				CoverLetter: targets[i].CoverLetter,
+				Title:       targets[i].Title,
+				Company:     targets[i].Company,
+				EmailAlias:  targets[i].EmailAlias,
+			})
+			if clErr != nil {
+				coverLetterWarnings[targets[i].ID] = firstLine(clErr)
+			} else {
+				targets[i].CoverLetterPDFPath = clPath
+				targets[i].CoverLetterPDFFilename = clFilename
+			}
+		}
 	}
 
 	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
@@ -457,6 +487,12 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 		}
 		fmt.Fprintf(out, "\n[%d/%d] Staging #%d [%s] %s — %s (%s)\n", i+1, len(targets), target.ID, scoreStr, target.Company, target.Title, target.ATS)
 		fmt.Fprintf(out, "  Email: %s\n  CV:    %s\n", target.EmailAlias, target.CVFilename)
+		if target.CoverLetterPDFFilename != "" {
+			fmt.Fprintf(out, "  Cover: %s\n", target.CoverLetterPDFFilename)
+		}
+		if warn, ok := coverLetterWarnings[target.ID]; ok {
+			fmt.Fprintf(out, "  MANUAL cover letter PDF (%s)\n", warn)
+		}
 
 		report, fillErr := stageTargetOnPage(page, prof, target)
 		for _, line := range report {
@@ -702,9 +738,40 @@ func fillAshby(page playwright.Page, prof config.ApplicantProfile, job JobTarget
 	}
 
 	// 4. Custom fields
+	coverLetterAttached := false
 	if job.Schema != nil {
 		for _, field := range job.Schema.Fields {
+			if strings.EqualFold(field.Type, "file") && !strings.HasPrefix(field.Path, "_systemfield_") && isCoverLetterLabel(field.Title) {
+				if job.CoverLetterPDFPath != "" {
+					fid := field.Path
+					el := page.Locator(fmt.Sprintf(`input[type="file"][id=%q], input[type="file"][name=%q]`, fid, fid)).First()
+					if !hasCount(el) {
+						el = page.Locator(fmt.Sprintf(`label[for=%q]`, fid)).Locator("..").Locator(`input[type="file"]`).First()
+					}
+					if hasCount(el) {
+						if err := el.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+							report = append(report, fmt.Sprintf("OK %s -> %s", truncate(field.Title, 38), job.CoverLetterPDFFilename))
+							coverLetterAttached = true
+						} else {
+							report = append(report, fmt.Sprintf("MANUAL %s (%s)", truncate(field.Title, 38), firstLine(err)))
+						}
+					} else {
+						report = append(report, fmt.Sprintf("MANUAL %s (file input not found)", truncate(field.Title, 38)))
+					}
+				} else if field.Required {
+					report = append(report, "MANUAL "+truncate(field.Title, 55))
+				}
+				continue
+			}
+
 			ans := ResolveAnswer(prof, job, field)
+			if ans == nil && job.CoverLetter != "" && isCoverLetterLabel(field.Title) && !strings.HasPrefix(field.Path, "_systemfield_") {
+				ft := strings.ToLower(strings.TrimSpace(field.Type))
+				if ft == "longtext" || ft == "textarea" || ft == "long_text" || ft == "string" {
+					ans = &ResolvedFieldAnswer{Value: job.CoverLetter, Kind: "text"}
+					coverLetterAttached = true
+				}
+			}
 			if ans == nil {
 				if field.Required && !strings.HasPrefix(field.Path, "_systemfield_") {
 					report = append(report, "MANUAL "+truncate(field.Title, 55))
@@ -793,6 +860,40 @@ func fillAshby(page playwright.Page, prof config.ApplicantProfile, job JobTarget
 			}
 		}
 	}
+	// 5. Fallback scan for cover-letter file inputs (never touching #_systemfield_resume)
+	if !coverLetterAttached && job.CoverLetterPDFPath != "" {
+		fileInputs := page.Locator(`input[type="file"]`)
+		cnt, _ := fileInputs.Count()
+		for i := 0; i < cnt; i++ {
+			fi := fileInputs.Nth(i)
+			metaAny, err := fi.Evaluate(`el => {
+				const id = el.id || "";
+				const name = el.name || "";
+				const aria = el.getAttribute("aria-label") || "";
+				const lbl = id ? (document.querySelector('label[for="' + CSS.escape(id) + '"]')?.innerText || "") : "";
+				const box = el.closest('[class*="field"], [class*="Field"], fieldset, label, section, div')?.innerText || "";
+				return { id, name, text: [id, name, aria, lbl, box.slice(0, 200)].join(" ") };
+			}`, nil)
+			if err != nil {
+				continue
+			}
+			m, _ := metaAny.(map[string]any)
+			id, _ := m["id"].(string)
+			name, _ := m["name"].(string)
+			text, _ := m["text"].(string)
+			if id == "_systemfield_resume" || name == "_systemfield_resume" {
+				continue
+			}
+			if isCoverLetterLabel(text) {
+				if err := fi.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+					report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+				} else {
+					report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+				}
+				break
+			}
+		}
+	}
 	return report, nil
 }
 
@@ -866,6 +967,30 @@ func fillGreenhouse(page playwright.Page, prof config.ApplicantProfile, job JobT
 			}
 		} else {
 			report = append(report, "MANUAL resume input not found")
+		}
+	}
+
+	// 1b. Cover letter (file upload preferred, fallback to text area)
+	if job.CoverLetterPDFPath != "" || job.CoverLetter != "" {
+		clAttached := false
+		if job.CoverLetterPDFPath != "" {
+			clFile := root.Locator(`#cover_letter, #apply-cover_letter, input[type="file"][name*="cover"]`).First()
+			if hasCount(clFile) {
+				if err := clFile.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+					report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+					clAttached = true
+				} else {
+					report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+				}
+			}
+		}
+		if !clAttached && job.CoverLetter != "" {
+			clText := root.Locator(`#cover_letter_text, textarea[name*="cover"]`).First()
+			if hasCount(clText) {
+				if err := clText.Fill(job.CoverLetter); err == nil {
+					report = append(report, "OK cover_letter (text)")
+				}
+			}
 		}
 	}
 
@@ -994,6 +1119,27 @@ func fillRecruitee(page playwright.Page, prof config.ApplicantProfile, job JobTa
 	} else {
 		report = append(report, fmt.Sprintf("OK name/email/phone -> %s", job.EmailAlias))
 		report = append(report, "MANUAL attach CV (PDF not configured)")
+	}
+
+	if job.CoverLetterPDFPath != "" || job.CoverLetter != "" {
+		clAttached := false
+		if job.CoverLetterPDFPath != "" {
+			if clFile := page.Locator(`input[type="file"][name*="cover"]`).First(); hasCount(clFile) {
+				if err := clFile.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+					report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+					clAttached = true
+				} else {
+					report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+				}
+			}
+		}
+		if !clAttached && job.CoverLetter != "" {
+			if clText := page.Locator(`textarea[name="candidate.cover_letter"], textarea[name*="cover"]`).First(); hasCount(clText) {
+				if err := clText.Fill(job.CoverLetter); err == nil {
+					report = append(report, "OK cover_letter (text)")
+				}
+			}
+		}
 	}
 
 	rawGroups, err := page.Evaluate(`() => {
@@ -1131,6 +1277,16 @@ func fillLever(page playwright.Page, prof config.ApplicantProfile, job JobTarget
 		}
 	} else {
 		report = append(report, "MANUAL attach CV")
+	}
+
+	if job.CoverLetterPDFPath != "" {
+		if clFile := form.Locator(`input[type="file"][name*="cover"]`).First(); hasCount(clFile) {
+			if err := clFile.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+				report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+			} else {
+				report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+			}
+		}
 	}
 
 	questions, _ := form.Locator(".application-question").All()
@@ -1347,6 +1503,39 @@ func fillTeamtailor(page playwright.Page, prof config.ApplicantProfile, job JobT
 		}
 	}
 
+	// 3b. Cover letter upload (Teamtailor Dropzone file chooser or file input, fallback textarea)
+	clAttached := false
+	if job.CoverLetterPDFPath != "" {
+		clTrigger := form.Locator(`#upload_cover_letter_field [data-forms--inputs--upload-target="trigger"]`).First()
+		if hasCount(clTrigger) {
+			fc, err := page.ExpectFileChooser(func() error {
+				return clTrigger.Click()
+			}, playwright.PageExpectFileChooserOptions{Timeout: playwright.Float(8000)})
+			if err == nil && fc != nil && fc.SetFiles(job.CoverLetterPDFPath) == nil {
+				report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+				clAttached = true
+				time.Sleep(1000 * time.Millisecond)
+			} else {
+				report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+			}
+		} else if clFile := form.Locator(`input[type="file"][name*="cover"]`).First(); hasCount(clFile) {
+			if err := clFile.SetInputFiles(job.CoverLetterPDFPath); err == nil {
+				report = append(report, "OK cover_letter -> "+job.CoverLetterPDFFilename)
+				clAttached = true
+			} else {
+				report = append(report, "MANUAL cover_letter ("+firstLine(err)+")")
+			}
+		}
+	}
+	if !clAttached && job.CoverLetter != "" {
+		if clText := form.Locator(`textarea[name*="cover_letter"], textarea[name*="cover"]`).First(); hasCount(clText) {
+			if clText.Fill(job.CoverLetter, playwright.LocatorFillOptions{Timeout: playwright.Float(5000)}) == nil {
+				report = append(report, "OK cover_letter (text)")
+				clAttached = true
+			}
+		}
+	}
+
 	// 4. Custom textareas
 	tas := form.Locator("textarea")
 	taCount, _ := tas.Count()
@@ -1354,6 +1543,9 @@ func fillTeamtailor(page playwright.Page, prof config.ApplicantProfile, job JobT
 		ta := tas.Nth(i)
 		id, _ := ta.GetAttribute("id")
 		name, _ := ta.GetAttribute("name")
+		if clAttached && (strings.Contains(strings.ToLower(name), "cover") || strings.Contains(strings.ToLower(id), "cover")) {
+			continue
+		}
 		labelText := ""
 		if id != "" {
 			labelText, _ = form.Locator(fmt.Sprintf(`label[for=%q]`, id)).First().InnerText()

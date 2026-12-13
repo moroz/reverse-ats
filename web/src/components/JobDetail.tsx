@@ -8,6 +8,7 @@ import {
   ExternalLink,
   FileCheck2,
   FilePenLine,
+  FileText,
   History,
   Loader2,
   MailOpen,
@@ -199,18 +200,22 @@ export function JobDetailPanel({
         onChanged?.(next);
         if (!isPrepJobActive(next.prepJob)) {
           refresh();
-          const isEssays = next.prepJob?.mode === "essays";
+          const mode = next.prepJob?.mode;
           if (next.prepJob?.state === "completed") {
             toast(
-              isEssays
-                ? `Drafted essays for #${next.id} ${next.company}`
-                : `Prepared factual fields for #${next.id} ${next.company}`,
+              mode === "cover_letter"
+                ? `Drafted cover letter for #${next.id} ${next.company}`
+                : mode === "essays"
+                  ? `Drafted essays for #${next.id} ${next.company}`
+                  : `Prepared factual fields for #${next.id} ${next.company}`,
             );
           } else if (isPrepJobFailed(next.prepJob)) {
             toast(
-              isEssays
-                ? `Essay drafting failed for #${next.id} ${next.company}`
-                : `Factual prep failed for #${next.id} ${next.company}`,
+              mode === "cover_letter"
+                ? `Cover letter drafting failed for #${next.id} ${next.company}`
+                : mode === "essays"
+                  ? `Essay drafting failed for #${next.id} ${next.company}`
+                  : `Factual prep failed for #${next.id} ${next.company}`,
               "error",
             );
           }
@@ -249,18 +254,20 @@ export function JobDetailPanel({
   async function prepareWithAI(mode: PrepareMode = "factual") {
     setPrepSubmitting(true);
     try {
-      const res = await api.prepareJob(j.id, mode);
+      const res = await api.prepareJob(j.id, { mode });
       const next: JobDetailView = { ...j, prepJob: res.prepJob ?? j.prepJob };
       setCurrent(next);
       onChanged?.(next);
+      const modeLabel =
+        mode === "cover_letter"
+          ? "cover letter drafting"
+          : mode === "essays"
+            ? "essay drafting"
+            : "factual prep";
       if (res.duplicate && res.state !== "available") {
-        toast(`#${j.id} ${j.company} ${mode === "essays" ? "essay drafting" : "factual prep"} is already ${res.state}`);
+        toast(`#${j.id} ${j.company} ${modeLabel} is already ${res.state}`);
       } else {
-        toast(
-          mode === "essays"
-            ? `Queued essay drafting for #${j.id} ${j.company}`
-            : `Queued factual prep for #${j.id} ${j.company}`,
-        );
+        toast(`Queued ${modeLabel} for #${j.id} ${j.company}`);
       }
       refresh();
     } catch (e) {
@@ -331,9 +338,19 @@ export function JobDetailPanel({
     }
   }
 
+  async function copyCoverLetterPdfPath() {
+    try {
+      const res = await api.ensureCoverLetterPdfPath(j.id);
+      await copyText(res.path);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
   const t = j.triage;
   const cvName = cvFilename(j.title, j.company, cvNamePrefix);
   const isOpenRole = j.status === "new" || j.status === "shortlisted";
+  const hasCoverLetterPdf = Boolean(j.application?.coverLetter || j.application?.hasCoverLetterPdfSource);
 
   return (
     <article className="flex flex-col pb-10">
@@ -406,6 +423,24 @@ export function JobDetailPanel({
             </TooltipTrigger>
             <TooltipContent>Materialize {cvName} and copy full path for file picker</TooltipContent>
           </Tooltip>
+          {hasCoverLetterPdf && (
+            <>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button type="button" variant="secondary" size="sm" onClick={copyCoverLetterPdfPath}>
+                    <Copy className="size-3.5" aria-hidden /> Copy cover letter PDF
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent>Compile cover letter PDF via Typst and copy full path for file picker</TooltipContent>
+              </Tooltip>
+              <Button variant="outline" size="sm" asChild>
+                <a href={api.coverLetterPdfUrl(j.id)} target="_blank" rel="noreferrer">
+                  <FileText className="size-3.5" aria-hidden /> Preview PDF
+                  <span className="sr-only">(opens in new tab)</span>
+                </a>
+              </Button>
+            </>
+          )}
         </div>
 
         <form
@@ -494,6 +529,25 @@ export function JobDetailPanel({
                     title={activeStageResult.cvPath ? `Copy full path: ${activeStageResult.cvPath}` : "Copy full CV path"}
                   >
                     CV: {activeStageResult.cvPath || activeStageResult.cvFileName}
+                    <Copy className="size-2.5 text-muted-foreground" aria-hidden />
+                  </button>
+                )}
+                {(activeStageResult.coverLetterPdfPath || activeStageResult.coverLetterPdfFilename) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      activeStageResult.coverLetterPdfPath
+                        ? copyText(activeStageResult.coverLetterPdfPath)
+                        : copyCoverLetterPdfPath()
+                    }
+                    className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-accent"
+                    title={
+                      activeStageResult.coverLetterPdfPath
+                        ? `Copy full path: ${activeStageResult.coverLetterPdfPath}`
+                        : "Copy full cover letter PDF path"
+                    }
+                  >
+                    Cover: {activeStageResult.coverLetterPdfPath || activeStageResult.coverLetterPdfFilename}
                     <Copy className="size-2.5 text-muted-foreground" aria-hidden />
                   </button>
                 )}
@@ -634,14 +688,21 @@ export function JobDetailPanel({
                       disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
                       onClick={() => prepareWithAI("factual")}
                     >
-                      {prepSubmitting || (prepActive && !prepRetryable && j.prepJob?.mode !== "essays") ? (
+                      {prepSubmitting ||
+                      (prepActive &&
+                        !prepRetryable &&
+                        j.prepJob?.mode !== "essays" &&
+                        j.prepJob?.mode !== "cover_letter") ? (
                         <Loader2 className="size-3 animate-spin" aria-hidden />
                       ) : prepFailed || prepRetryable ? (
                         <RotateCw className="size-3" aria-hidden />
                       ) : (
                         <Sparkles className="size-3" aria-hidden />
                       )}
-                      {prepActive && !prepRetryable && j.prepJob?.mode !== "essays"
+                      {prepActive &&
+                      !prepRetryable &&
+                      j.prepJob?.mode !== "essays" &&
+                      j.prepJob?.mode !== "cover_letter"
                         ? j.prepJob?.state === "running"
                           ? "Preparing…"
                           : "Queued…"
@@ -681,6 +742,36 @@ export function JobDetailPanel({
                       {essayModel
                         ? `Draft open-ended essays using ${essayModel} + career dossiers`
                         : "Draft open-ended essays using [essay] strong model + career dossiers"}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+                {!j.application?.noAiAttestation && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        className="h-6 border border-sky-500/35 bg-sky-500/12 px-2 text-xs text-sky-800 hover:bg-sky-500/20 dark:text-sky-200"
+                        disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
+                        onClick={() => prepareWithAI("cover_letter")}
+                      >
+                        {prepActive && !prepRetryable && j.prepJob?.mode === "cover_letter" ? (
+                          <Loader2 className="size-3 animate-spin" aria-hidden />
+                        ) : (
+                          <FileText className="size-3" aria-hidden />
+                        )}
+                        {prepActive && !prepRetryable && j.prepJob?.mode === "cover_letter"
+                          ? j.prepJob?.state === "running"
+                            ? "Drafting…"
+                            : "Queued…"
+                          : "Draft cover letter"}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {essayModel
+                        ? `Draft tailored cover letter using ${essayModel} + career dossiers (preserves existing answers)`
+                        : "Draft tailored cover letter using [essay] strong model + career dossiers (preserves existing answers)"}
                     </TooltipContent>
                   </Tooltip>
                 )}
@@ -886,27 +977,40 @@ export function JobDetailPanel({
               );
             })()}
 
-            {j.application.coverLetter && (
+            {hasCoverLetterPdf && (
               <div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setShowCoverLetter((v) => !v)}
-                  >
-                    {showCoverLetter ? "Hide cover letter" : "Show cover letter"}
+                <div className="flex flex-wrap items-center gap-2">
+                  {j.application.coverLetter && (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShowCoverLetter((v) => !v)}
+                      >
+                        {showCoverLetter ? "Hide cover letter" : "Show cover letter"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => copyText(j.application!.coverLetter!, "cover letter")}
+                      >
+                        <Copy className="size-3.5" aria-hidden /> Copy text
+                      </Button>
+                    </>
+                  )}
+                  <Button type="button" variant="secondary" size="sm" onClick={copyCoverLetterPdfPath}>
+                    <Copy className="size-3.5" aria-hidden /> Copy cover letter PDF
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => copyText(j.application!.coverLetter!, "cover letter")}
-                  >
-                    <Copy className="size-3.5" aria-hidden /> Copy
+                  <Button variant="outline" size="sm" asChild>
+                    <a href={api.coverLetterPdfUrl(j.id)} target="_blank" rel="noreferrer">
+                      <FileText className="size-3.5" aria-hidden /> Preview PDF
+                      <span className="sr-only">(opens in new tab)</span>
+                    </a>
                   </Button>
                 </div>
-                {showCoverLetter && (
+                {j.application.coverLetter && showCoverLetter && (
                   <div className="mt-2 rounded-md border bg-muted/20 p-3 text-sm leading-relaxed whitespace-pre-wrap select-text">
                     {j.application.coverLetter}
                   </div>

@@ -10,23 +10,26 @@ import (
 )
 
 type JobTarget struct {
-	ID                int64
-	Company           string
-	Title             string
-	Score             *int
-	URL               string
-	ATS               string
-	ScrapedSource     string
-	EmailAlias        string
-	SalaryAsk         string
-	CVPath            string
-	CVFilename        string
-	CurrentCompany    string
-	PreferredLocs     []string
-	GreenhouseBoard   string
-	GreenhouseToken   string
-	CustomAnswers     map[string]any
-	Schema            *FormSchema
+	ID                     int64
+	Company                string
+	Title                  string
+	Score                  *int
+	URL                    string
+	ATS                    string
+	ScrapedSource          string
+	EmailAlias             string
+	SalaryAsk              string
+	CVPath                 string
+	CVFilename             string
+	CoverLetter            string
+	CoverLetterPDFPath     string
+	CoverLetterPDFFilename string
+	CurrentCompany         string
+	PreferredLocs          []string
+	GreenhouseBoard        string
+	GreenhouseToken        string
+	CustomAnswers          map[string]any
+	Schema                 *FormSchema
 }
 
 type ResolvedFieldAnswer struct {

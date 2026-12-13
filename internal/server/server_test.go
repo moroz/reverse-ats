@@ -940,3 +940,160 @@ func TestServerJobCVPathEndpoint(t *testing.T) {
 		t.Fatalf("expected materialized CV file at %q: %v", got.Path, err)
 	}
 }
+
+func TestServerCoverLetterPDFEndpointsAndPrepareMode(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/acme/1", Title: "Senior Go Engineer", Company: "Acme Corp"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetStatus(1, model.StatusShortlisted, "cli", "")
+
+	tmp := t.TempDir()
+	cvDir := filepath.Join(tmp, "cv")
+	dataDir := filepath.Join(tmp, "data")
+	cfgDir := filepath.Join(tmp, "config")
+	for _, d := range []string{cvDir, dataDir, cfgDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "applicant-profile.toml"), []byte(`
+fullName = "Jane Doe"
+email = "jane@example.dev"
+emailDomain = "example.dev"
+emailMode = "per-company"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := config.Paths{
+		Home:        tmp,
+		DataDir:     dataDir,
+		ConfigDir:   cfgDir,
+		RiverDBPath: filepath.Join(dataDir, "river.db"),
+	}
+	prepSvc := &prepare.Service{Store: st, Paths: paths}
+	prepQ, err := prepare.NewQueue(context.Background(), prepSvc, prepare.QueueOptions{RiverDBPath: paths.RiverDBPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepQ.Stop(context.Background())
+
+	srv := New(st, Options{
+		Host:         "127.0.0.1",
+		Port:         4328,
+		CVNamePrefix: "CV_Jane_Doe",
+		Paths:        paths,
+		PrepQueue:    prepQ,
+	})
+	h := srv.Handler()
+
+	doReq := func(method, target, body string) *httptest.ResponseRecorder {
+		var rdr *strings.Reader
+		if body != "" {
+			rdr = strings.NewReader(body)
+		} else {
+			rdr = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:4328"+target, rdr)
+		req.Host = "127.0.0.1:4328"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Before any cover letter source exists, POST & GET return 404.
+	if rec := doReq(http.MethodPost, "/api/jobs/1/cover-letter-pdf", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 without cover letter source, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := doReq(http.MethodGet, "/api/jobs/1/cover-letter-pdf", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on GET without cover letter source, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Create per-company cv/cover-acmecorp.pdf + application row -> hasCoverLetterPdfSource is true in detail & queue.
+	pdfFixture := []byte("%PDF-1.4\n%acme-cover-fixture\n")
+	if err := os.WriteFile(filepath.Join(cvDir, "cover-acmecorp.pdf"), pdfFixture, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ats := "ashby"
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{ATSType: &ats}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := doReq(http.MethodGet, "/api/jobs/1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs/1 status=%d", rec.Code)
+	}
+	var detail JobDetailView
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.Application == nil || !detail.Application.HasCoverLetterPDFSource {
+		t.Fatalf("expected hasCoverLetterPdfSource=true on detail, got %+v", detail.Application)
+	}
+
+	rec = doReq(http.MethodGet, "/api/queue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue status=%d", rec.Code)
+	}
+	var qResp struct {
+		Items []QueueItemView `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(qResp.Items) != 1 || qResp.Items[0].Application == nil || !qResp.Items[0].Application.HasCoverLetterPDFSource {
+		t.Fatalf("expected hasCoverLetterPdfSource=true in /api/queue, got %+v", qResp.Items)
+	}
+
+	// 3. POST /api/jobs/1/cover-letter-pdf materializes and returns path, filename, source.
+	rec = doReq(http.MethodPost, "/api/jobs/1/cover-letter-pdf", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/jobs/1/cover-letter-pdf status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var clResp struct {
+		Path     string `json:"path"`
+		Filename string `json:"filename"`
+		Source   string `json:"source"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &clResp); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(clResp.Path) || clResp.Filename != "Cover_Letter_Jane_Doe_Senior_Go_Engineer_Acme_Corp.pdf" || clResp.Source != "cv-pdf" {
+		t.Fatalf("unexpected POST cover-letter-pdf response: %+v", clResp)
+	}
+
+	// 4. GET /api/jobs/1/cover-letter-pdf serves inline PDF bytes.
+	rec = doReq(http.MethodGet, "/api/jobs/1/cover-letter-pdf", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs/1/cover-letter-pdf status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/pdf") {
+		t.Fatalf("expected application/pdf Content-Type, got %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "inline;") || !strings.Contains(cd, clResp.Filename) {
+		t.Fatalf("unexpected Content-Disposition: %q", cd)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), pdfFixture) {
+		t.Fatalf("PDF body mismatch: got %q", rec.Body.String())
+	}
+
+	// 5. POST /api/jobs/1/prepare accepts mode: "cover_letter".
+	rec = doReq(http.MethodPost, "/api/jobs/1/prepare", `{"mode":"cover_letter"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/jobs/1/prepare cover_letter status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var enq prepare.EnqueueResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &enq); err != nil {
+		t.Fatal(err)
+	}
+	if enq.Mode != prepare.ModeCoverLetter || enq.PrepJob == nil || enq.PrepJob.Mode != prepare.ModeCoverLetter {
+		t.Fatalf("expected enqueued cover_letter mode, got %+v", enq)
+	}
+}

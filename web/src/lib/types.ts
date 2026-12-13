@@ -78,6 +78,7 @@ export interface ApplicationView {
   salaryAsk: string | null;
   cvVariant: string | null;
   coverLetter: string | null;
+  hasCoverLetterPdfSource?: boolean;
   notes: string | null;
   hasFormSchema: boolean;
   formFieldCount: number;
@@ -116,11 +117,12 @@ export interface QueueApplicationSummary {
   unansweredEssayCount: number;
   answerCount: number;
   hasCoverLetter: boolean;
+  hasCoverLetterPdfSource?: boolean;
   hasNotes: boolean;
   updatedAt: string;
 }
 
-export type PrepareMode = "factual" | "essays" | "full";
+export type PrepareMode = "factual" | "essays" | "cover_letter" | "full";
 
 export type PrepJobState =
   | "available"
@@ -168,6 +170,9 @@ export interface ApplyStageResult {
   applyUrl: string;
   cvFileName: string;
   cvPath?: string;
+  coverLetter?: string;
+  coverLetterPdfPath?: string;
+  coverLetterPdfFilename?: string;
   filledCount: number;
   manualCount: number;
   manualFields: string[];
@@ -179,6 +184,12 @@ export interface ApplyStageResult {
 export interface JobCVPathResponse {
   path: string;
   filename: string;
+}
+
+export interface JobCoverLetterPDFResponse {
+  path: string;
+  filename: string;
+  source: string;
 }
 
 export function isPrepJobActive(job: PrepJobStatus | null | undefined): boolean {

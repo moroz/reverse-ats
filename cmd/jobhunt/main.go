@@ -82,8 +82,10 @@ CRM & Web UI
   note <id> <text...>
   app show <id> [--json]
   app set <id> [--apply-url U] [--ats T] [--email E] [--salary S] [--cv C] [--notes N] [--cover-letter-file F] [--answers-json F|-] [--schema-json F|-] [--answer K=V]
-  app prepare [--essays | --mode factual|essays|full] <id | next> [...] [--json]
-                                    fetch live ATS form & prepare factual fields (default) or draft essays with [essay] model + dossiers
+  app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] <id | next> [...] [--json]
+                                    fetch live ATS form & prepare factual fields (default), draft essays, or draft a cover letter with [essay] model + dossiers
+  app cover-letter <id> [--print-path] [--json]
+                                    compile/materialize a per-company cover letter PDF via Typst
   app list [--json]
   stats [--json]
 
@@ -255,7 +257,7 @@ func isReadOnlyCommand(cmd string, rest []string) bool {
 	case "queue":
 		return len(rest) == 0 || rest[0] == "list" || strings.HasPrefix(rest[0], "-")
 	case "app":
-		return len(rest) == 0 || rest[0] == "show" || rest[0] == "list"
+		return len(rest) == 0 || rest[0] == "show" || rest[0] == "list" || rest[0] == "cover-letter"
 	case "inbox":
 		return len(rest) > 0 && (rest[0] == "list" || rest[0] == "export")
 	case "triage":
@@ -1191,7 +1193,7 @@ func printApplicationRecord(a *model.ApplicationRecord) {
 
 func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jobhunt app <show|set|prepare|list> ...")
+		return errors.New("usage: jobhunt app <show|set|prepare|cover-letter|list> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -1373,19 +1375,32 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		fs := flag.NewFlagSet("app prepare", flag.ContinueOnError)
 		asJSON := fs.Bool("json", false, "output JSON")
 		essaysFlag := fs.Bool("essays", false, "draft open-ended essay answers using the [essay] strong model and career dossiers")
-		modeFlag := fs.String("mode", "", "preparation mode: factual (default), essays, or full")
+		coverLetterFlag := fs.Bool("cover-letter", false, "draft a tailored cover letter using the [essay] strong model and career dossiers")
+		modeFlag := fs.String("mode", "", "preparation mode: factual (default), essays, cover_letter, or full")
 		if err := parseFlexibleFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: jobhunt app prepare [--essays | --mode factual|essays|full] <id | next> [...] [--json]")
+			return errors.New("usage: jobhunt app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] <id | next> [...] [--json]")
 		}
-		if *essaysFlag && strings.TrimSpace(*modeFlag) != "" {
-			return errors.New("cannot combine --essays and --mode")
+		modeFlagsCount := 0
+		if *essaysFlag {
+			modeFlagsCount++
+		}
+		if *coverLetterFlag {
+			modeFlagsCount++
+		}
+		if strings.TrimSpace(*modeFlag) != "" {
+			modeFlagsCount++
+		}
+		if modeFlagsCount > 1 {
+			return errors.New("cannot combine --essays, --cover-letter, and --mode")
 		}
 		rawMode := *modeFlag
 		if *essaysFlag {
 			rawMode = prepare.ModeEssays
+		} else if *coverLetterFlag {
+			rawMode = prepare.ModeCoverLetter
 		}
 		mode, err := prepare.NormalizeMode(rawMode)
 		if err != nil {
@@ -1429,7 +1444,10 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 					fmt.Printf("#%d %s — %s (%s, mode=%s, model=%s): %d answer(s), ask=%q, alias=%s, manual=%d\n",
 						res.JobID, res.Company, res.Title, res.ATSType, res.Mode, res.Model, res.AnswerCount, res.SalaryAsk, res.EmailAlias, len(res.ManualFields))
 					if res.NoAIAttestation {
-						fmt.Println("  ! strict no-AI attestation detected — essay fields left blank for manual writing")
+						fmt.Println("  ! strict no-AI attestation detected — essay/cover letter drafting skipped for manual writing")
+					}
+					if res.CoverLetterPDFPath != "" {
+						fmt.Printf("  cover_letter_pdf: %s\n", res.CoverLetterPDFPath)
 					}
 					for _, mf := range res.ManualFields {
 						label := mf.Title
@@ -1450,8 +1468,70 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		}
 		return nil
 
+	case "cover-letter":
+		fs := flag.NewFlagSet("app cover-letter", flag.ContinueOnError)
+		printPath := fs.Bool("print-path", false, "print only the absolute PDF path")
+		asJSON := fs.Bool("json", false, "output JSON")
+		recipient := fs.String("recipient", "", "optional recipient address block")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: jobhunt app cover-letter <id> [--print-path] [--json]")
+		}
+		id, err := strconv.ParseInt(fs.Arg(0), 10, 64)
+		if err != nil || id <= 0 {
+			return fmt.Errorf("invalid job id %q", fs.Arg(0))
+		}
+		detail, err := st.GetJobDetail(id)
+		if err != nil {
+			return err
+		}
+		if detail == nil {
+			return fmt.Errorf("no job #%d", id)
+		}
+		prof, err := config.LoadApplicantProfileOptional(paths)
+		if err != nil {
+			return err
+		}
+		var coverLetter string
+		emailAlias := apply.CompanyEmail(detail.Company, prof)
+		if detail.Application != nil {
+			if detail.Application.CoverLetter != nil {
+				coverLetter = *detail.Application.CoverLetter
+			}
+			if detail.Application.EmailAlias != nil && strings.TrimSpace(*detail.Application.EmailAlias) != "" {
+				emailAlias = strings.TrimSpace(*detail.Application.EmailAlias)
+			}
+		}
+		absPath, filename, source, err := apply.MaterializeCoverLetterPDF(paths, prof, apply.CoverLetterPDFRequest{
+			CoverLetter: coverLetter,
+			Title:       detail.Title,
+			Company:     detail.Company,
+			EmailAlias:  emailAlias,
+			Recipient:   *recipient,
+		})
+		if err != nil {
+			return err
+		}
+		if *printPath {
+			fmt.Println(absPath)
+			return nil
+		}
+		if *asJSON {
+			printJSON(map[string]any{
+				"jobId":    id,
+				"path":     absPath,
+				"filename": filename,
+				"source":   source,
+			})
+			return nil
+		}
+		fmt.Printf("path:     %s\nfilename: %s\nsource:   %s\n", absPath, filename, source)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown app subcommand %q (use show, set, prepare, or list)", sub)
+		return fmt.Errorf("unknown app subcommand %q (use show, set, prepare, cover-letter, or list)", sub)
 	}
 }
 

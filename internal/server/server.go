@@ -11,6 +11,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -264,6 +265,8 @@ func (s *Server) registerRoutes() {
 	api.POST("/jobs/:id/prepare", s.handlePrepareJob)
 	api.POST("/jobs/:id/apply", s.handleApplyJob)
 	api.POST("/jobs/:id/cv-path", s.handleJobCVPath)
+	api.POST("/jobs/:id/cover-letter-pdf", s.handleJobCoverLetterPDF)
+	api.GET("/jobs/:id/cover-letter-pdf", s.handleServeCoverLetterPDF)
 	api.PUT("/jobs/:id/application", s.handleUpsertApplication)
 	api.PATCH("/jobs/:id/application", s.handleUpsertApplication)
 	api.PATCH("/jobs/:id/status", s.handleUpdateStatus)
@@ -355,9 +358,10 @@ type ApplicationView struct {
 	ATSType              *string                `json:"atsType"`
 	EmailAlias           *string                `json:"emailAlias"`
 	SalaryAsk            *string                `json:"salaryAsk"`
-	CVVariant            *string                `json:"cvVariant"`
-	CoverLetter          *string                `json:"coverLetter"`
-	Notes                *string                `json:"notes"`
+	CVVariant               *string                `json:"cvVariant"`
+	CoverLetter             *string                `json:"coverLetter"`
+	HasCoverLetterPDFSource bool                   `json:"hasCoverLetterPdfSource"`
+	Notes                   *string                `json:"notes"`
 	HasFormSchema        bool                   `json:"hasFormSchema"`
 	FormFieldCount       int                    `json:"formFieldCount"`
 	EssayCount           int                    `json:"essayCount"`
@@ -381,9 +385,10 @@ type QueueApplicationSummary struct {
 	EssayCount           int     `json:"essayCount"`
 	RequiredEssayCount   int     `json:"requiredEssayCount"`
 	UnansweredEssayCount int     `json:"unansweredEssayCount"`
-	AnswerCount          int     `json:"answerCount"`
-	HasCoverLetter       bool    `json:"hasCoverLetter"`
-	HasNotes             bool    `json:"hasNotes"`
+	AnswerCount             int     `json:"answerCount"`
+	HasCoverLetter          bool    `json:"hasCoverLetter"`
+	HasCoverLetterPDFSource bool    `json:"hasCoverLetterPdfSource"`
+	HasNotes                bool    `json:"hasNotes"`
 	UpdatedAt            string  `json:"updatedAt"`
 }
 
@@ -623,24 +628,30 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 			attestTexts = append(attestTexts, f.Title)
 		}
 		noAIAttestation := prepare.HasNoAIAttestation(attestTexts...)
+		clText := ""
+		if d.Application.CoverLetter != nil {
+			clText = *d.Application.CoverLetter
+		}
+		hasCoverLetterPDFSource := apply.HasCoverLetterSource(s.opts.Paths, d.Company, clText)
 		appView = &ApplicationView{
-			ApplyURL:             safeApplyURL,
-			ATSType:              d.Application.ATSType,
-			EmailAlias:           d.Application.EmailAlias,
-			SalaryAsk:            d.Application.SalaryAsk,
-			CVVariant:            d.Application.CVVariant,
-			CoverLetter:          d.Application.CoverLetter,
-			Notes:                d.Application.Notes,
-			HasFormSchema:        hasFormSchema,
-			FormFieldCount:       len(formFields),
-			EssayCount:           essayCount,
-			RequiredEssayCount:   reqEssayCount,
-			UnansweredEssayCount: unansweredEssayCount,
-			NoAIAttestation:      noAIAttestation,
-			FormFields:           formFields,
-			Answers:              resolved,
-			AnswersRaw:           rawAns,
-			UpdatedAt:            s.formatDateTime(d.Application.UpdatedAt),
+			ApplyURL:                safeApplyURL,
+			ATSType:                 d.Application.ATSType,
+			EmailAlias:              d.Application.EmailAlias,
+			SalaryAsk:               d.Application.SalaryAsk,
+			CVVariant:               d.Application.CVVariant,
+			CoverLetter:             d.Application.CoverLetter,
+			HasCoverLetterPDFSource: hasCoverLetterPDFSource,
+			Notes:                   d.Application.Notes,
+			HasFormSchema:           hasFormSchema,
+			FormFieldCount:          len(formFields),
+			EssayCount:              essayCount,
+			RequiredEssayCount:      reqEssayCount,
+			UnansweredEssayCount:    unansweredEssayCount,
+			NoAIAttestation:         noAIAttestation,
+			FormFields:              formFields,
+			Answers:                 resolved,
+			AnswersRaw:              rawAns,
+			UpdatedAt:               s.formatDateTime(d.Application.UpdatedAt),
 		}
 	}
 	var prepJob *prepare.PrepJobStatus
@@ -777,7 +788,12 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 			resolved, rawAns := model.ResolveApplicationAnswers(appRec.FormSchemaJSON, appRec.AnswersJSON)
 			answerCount := len(resolved)
 			essayCount, reqEssayCount, unansweredEssayCount := apply.CountEssayFields(formFields, rawAns)
-			hasCoverLetter := appRec.CoverLetter != nil && strings.TrimSpace(*appRec.CoverLetter) != ""
+			clText := ""
+			if appRec.CoverLetter != nil {
+				clText = *appRec.CoverLetter
+			}
+			hasCoverLetter := strings.TrimSpace(clText) != ""
+			hasCoverLetterPDFSource := apply.HasCoverLetterSource(s.opts.Paths, row.Company, clText)
 			hasNotes := appRec.Notes != nil && strings.TrimSpace(*appRec.Notes) != ""
 
 			hasMetadata := safeApplyURL != nil ||
@@ -801,9 +817,10 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 				EssayCount:           essayCount,
 				RequiredEssayCount:   reqEssayCount,
 				UnansweredEssayCount: unansweredEssayCount,
-				AnswerCount:          answerCount,
-				HasCoverLetter:       hasCoverLetter,
-				HasNotes:             hasNotes,
+				AnswerCount:             answerCount,
+				HasCoverLetter:          hasCoverLetter,
+				HasCoverLetterPDFSource: hasCoverLetterPDFSource,
+				HasNotes:                hasNotes,
 				UpdatedAt:            s.formatDateTime(appRec.UpdatedAt),
 			}
 			if appRec.ATSType != nil && strings.TrimSpace(*appRec.ATSType) != "" {
@@ -1303,6 +1320,90 @@ func (s *Server) handleJobCVPath(c *echo.Context) error {
 		"path":     absPath,
 		"filename": filename,
 	})
+}
+
+func sanitizeContentDispositionFilename(name string) string {
+	r := strings.NewReplacer(`"`, "", `\`, "", "\r", "", "\n", "", "/", "_", ";", "_")
+	clean := strings.TrimSpace(r.Replace(name))
+	if clean == "" {
+		return "cover-letter.pdf"
+	}
+	return clean
+}
+
+func (s *Server) materializeJobCoverLetterPDF(id int64) (absPath, filename, source string, err error) {
+	detail, err := s.store.GetJobDetail(id)
+	if err != nil {
+		return "", "", "", echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	if detail == nil {
+		return "", "", "", echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+	}
+	var prof config.ApplicantProfile
+	if s.opts.Paths.ConfigDir != "" {
+		var pErr error
+		prof, pErr = config.LoadApplicantProfileOptional(s.opts.Paths)
+		if pErr != nil {
+			return "", "", "", echo.NewHTTPError(http.StatusBadRequest, pErr.Error())
+		}
+	}
+	var coverLetter string
+	emailAlias := apply.CompanyEmail(detail.Company, prof)
+	if detail.Application != nil {
+		if detail.Application.CoverLetter != nil {
+			coverLetter = *detail.Application.CoverLetter
+		}
+		if detail.Application.EmailAlias != nil && strings.TrimSpace(*detail.Application.EmailAlias) != "" {
+			emailAlias = strings.TrimSpace(*detail.Application.EmailAlias)
+		}
+	}
+	absPath, filename, source, mErr := apply.MaterializeCoverLetterPDF(s.opts.Paths, prof, apply.CoverLetterPDFRequest{
+		CoverLetter: coverLetter,
+		Title:       detail.Title,
+		Company:     detail.Company,
+		EmailAlias:  emailAlias,
+	})
+	if mErr != nil {
+		if errors.Is(mErr, apply.ErrNoCoverLetterSource) {
+			return "", "", "", echo.NewHTTPError(http.StatusNotFound, mErr.Error())
+		}
+		return "", "", "", echo.NewHTTPError(http.StatusInternalServerError, mErr.Error()).Wrap(mErr)
+	}
+	return absPath, filename, source, nil
+}
+
+func (s *Server) handleJobCoverLetterPDF(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	absPath, filename, source, err := s.materializeJobCoverLetterPDF(id)
+	if err != nil {
+		return err
+	}
+	return c.JSON(http.StatusOK, map[string]string{
+		"path":     absPath,
+		"filename": filename,
+		"source":   source,
+	})
+}
+
+func (s *Server) handleServeCoverLetterPDF(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	absPath, filename, _, err := s.materializeJobCoverLetterPDF(id)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	safeName := sanitizeContentDispositionFilename(filename)
+	c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
+	return c.Blob(http.StatusOK, "application/pdf", data)
 }
 
 func (s *Server) handleUpsertApplication(c *echo.Context) error {

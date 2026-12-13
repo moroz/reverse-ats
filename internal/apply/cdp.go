@@ -65,28 +65,34 @@ type FieldLog struct {
 
 // StageResult describes the outcome of staging a single job application tab in Brave/Chromium.
 type StageResult struct {
-	JobID        int64      `json:"jobId"`
-	Company      string     `json:"company"`
-	Title        string     `json:"title"`
-	ATS          string     `json:"ats"`
-	ApplyURL     string     `json:"applyUrl"`
-	CVFileName   string     `json:"cvFileName"`
-	CVPath       string     `json:"cvPath,omitempty"`
-	FilledCount  int        `json:"filledCount"`
-	ManualCount  int        `json:"manualCount"`
-	ManualFields []string   `json:"manualFields"`
-	Fields       []FieldLog `json:"fields"`
-	Warning      string     `json:"warning,omitempty"`
-	CDPURL       string     `json:"cdpUrl"`
+	JobID                  int64      `json:"jobId"`
+	Company                string     `json:"company"`
+	Title                  string     `json:"title"`
+	ATS                    string     `json:"ats"`
+	ApplyURL               string     `json:"applyUrl"`
+	CVFileName             string     `json:"cvFileName"`
+	CVPath                 string     `json:"cvPath,omitempty"`
+	CoverLetter            string     `json:"coverLetter,omitempty"`
+	CoverLetterPDFPath     string     `json:"coverLetterPdfPath,omitempty"`
+	CoverLetterPDFFilename string     `json:"coverLetterPdfFilename,omitempty"`
+	FilledCount            int        `json:"filledCount"`
+	ManualCount            int        `json:"manualCount"`
+	ManualFields           []string   `json:"manualFields"`
+	Fields                 []FieldLog `json:"fields"`
+	Warning                string     `json:"warning,omitempty"`
+	CDPURL                 string     `json:"cdpUrl"`
 }
 
 // ApplyRequest contains the inputs needed to stage one job application tab.
 type ApplyRequest struct {
-	JobID        int64
-	Profile      config.ApplicantProfile
-	CVPath       string
-	CVPrefix     string
-	ExtraAnswers map[string]any
+	JobID                  int64
+	Profile                config.ApplicantProfile
+	CVPath                 string
+	CVPrefix               string
+	CoverLetter            string
+	CoverLetterPDFPath     string
+	CoverLetterPDFFilename string
+	ExtraAnswers           map[string]any
 }
 
 // Applier stages job applications in a browser. Implemented by CDPApplier and mockable in server tests.
@@ -376,17 +382,20 @@ func EnsureCDPBrowser(ctx context.Context, cfg CDPConfig) (*CDPVersionInfo, erro
 // BuildStageResult parses ATS fill report lines into a structured StageResult.
 func BuildStageResult(target JobTarget, report []string, cdpURL string, warning string) *StageResult {
 	res := &StageResult{
-		JobID:        target.ID,
-		Company:      target.Company,
-		Title:        target.Title,
-		ATS:          target.ATS,
-		ApplyURL:     target.URL,
-		CVFileName:   target.CVFilename,
-		CVPath:       target.CVPath,
-		ManualFields: []string{},
-		Fields:       make([]FieldLog, 0, len(report)),
-		Warning:      strings.TrimSpace(warning),
-		CDPURL:       cdpURL,
+		JobID:                  target.ID,
+		Company:                target.Company,
+		Title:                  target.Title,
+		ATS:                    target.ATS,
+		ApplyURL:               target.URL,
+		CVFileName:             target.CVFilename,
+		CVPath:                 target.CVPath,
+		CoverLetter:            target.CoverLetter,
+		CoverLetterPDFPath:     target.CoverLetterPDFPath,
+		CoverLetterPDFFilename: target.CoverLetterPDFFilename,
+		ManualFields:           []string{},
+		Fields:                 make([]FieldLog, 0, len(report)),
+		Warning:                strings.TrimSpace(warning),
+		CDPURL:                 cdpURL,
 	}
 
 	for _, raw := range report {
@@ -534,12 +543,38 @@ func (a *CDPApplier) ApplyJob(ctx context.Context, req ApplyRequest) (*StageResu
 	}
 
 	var warnings []string
+	var preReport []string
 	var tmpDir string
 	if dst, filename, cvErr := MaterializeNamedCV(a.paths, req.Profile, req.CVPath, target.Title, target.Company, req.CVPrefix); cvErr != nil {
 		warnings = append(warnings, cvErr.Error())
 	} else {
 		target.CVFilename = filename
 		target.CVPath = dst
+	}
+
+	if strings.TrimSpace(req.CoverLetter) != "" && strings.TrimSpace(target.CoverLetter) == "" {
+		target.CoverLetter = strings.TrimSpace(req.CoverLetter)
+	}
+	if strings.TrimSpace(req.CoverLetterPDFPath) != "" {
+		target.CoverLetterPDFPath = strings.TrimSpace(req.CoverLetterPDFPath)
+		target.CoverLetterPDFFilename = strings.TrimSpace(req.CoverLetterPDFFilename)
+		if target.CoverLetterPDFFilename == "" {
+			target.CoverLetterPDFFilename = filepath.Base(target.CoverLetterPDFPath)
+		}
+	} else if HasCoverLetterSource(a.paths, target.Company, target.CoverLetter) {
+		clPath, clFilename, _, clErr := MaterializeCoverLetterPDF(a.paths, req.Profile, CoverLetterPDFRequest{
+			CoverLetter: target.CoverLetter,
+			Title:       target.Title,
+			Company:     target.Company,
+			EmailAlias:  target.EmailAlias,
+		})
+		if clErr != nil {
+			warnings = append(warnings, "cover letter PDF: "+firstLine(clErr))
+			preReport = append(preReport, "MANUAL cover letter PDF ("+firstLine(clErr)+")")
+		} else {
+			target.CoverLetterPDFPath = clPath
+			target.CoverLetterPDFFilename = clFilename
+		}
 	}
 
 	cleanupTempOnErr := true
@@ -567,6 +602,9 @@ func (a *CDPApplier) ApplyJob(ctx context.Context, req ApplyRequest) (*StageResu
 
 	_ = page.BringToFront()
 	report, fillErr := stageTargetOnPage(page, req.Profile, target)
+	if len(preReport) > 0 {
+		report = append(preReport, report...)
+	}
 	if fillErr != nil {
 		if page.IsClosed() {
 			return nil, fmt.Errorf("stage #%d (%s): %w", target.ID, target.ATS, fillErr)

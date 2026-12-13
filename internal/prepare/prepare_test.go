@@ -838,4 +838,138 @@ func TestQueueDistinctModesNotDeduplicatedAgainstEachOther(t *testing.T) {
 	if err != nil || !rEssaysDup.Duplicate || rEssaysDup.RiverJobID != rEssays.RiverJobID {
 		t.Fatalf("expected second essays enqueue to deduplicate, got %+v vs %+v (err=%v)", rEssaysDup, rEssays, err)
 	}
+	rCover, err := q.EnqueueMode(context.Background(), 77, ModeCoverLetter)
+	if err != nil || rCover.Duplicate || rCover.Mode != ModeCoverLetter || rCover.RiverJobID == rEssays.RiverJobID {
+		t.Fatalf("expected cover_letter enqueue to be distinct from essays, got %+v vs %+v (err=%v)", rCover, rEssays, err)
+	}
+}
+
+func TestPrepareCoverLetterModePreservesAnswersAndRefusesNoAI(t *testing.T) {
+	if m, err := NormalizeMode("cover_letter"); err != nil || m != ModeCoverLetter {
+		t.Fatalf("NormalizeMode(cover_letter) = %q, %v", m, err)
+	}
+	if m, err := NormalizeMode("cover-letter"); err != nil || m != ModeCoverLetter {
+		t.Fatalf("NormalizeMode(cover-letter) = %q, %v", m, err)
+	}
+
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	paths := setupTestWorkspace(t, "http://127.0.0.1:1")
+	llmWithEssay := `
+provider = "openai"
+model = "fast-mini"
+baseUrl = "http://127.0.0.1:1"
+timeoutMs = 5000
+
+[essay]
+provider = "anthropic"
+model = "strong-opus"
+dossierPaths = ["cv/dossier.md"]
+`
+	if err := os.WriteFile(filepath.Join(paths.ConfigDir, "llm.toml"), []byte(llmWithEssay), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(paths.Home, "cv", "dossier.md"), []byte("VERIFIED DOSSIER: Built high-throughput Go SQLite sync service."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = ingest.IngestRawJobs(st, []model.RawJob{
+		{
+			Source:      "ashby",
+			URL:         "https://jobs.ashbyhq.com/acme/1",
+			Title:       "Senior Go Engineer",
+			Company:     "Acme",
+			Description: "Build distributed Go services with SQLite.",
+		},
+		{
+			Source:      "greenhouse",
+			URL:         "https://boards.greenhouse.io/strictco/jobs/2",
+			Title:       "Staff Go Engineer",
+			Company:     "StrictCo",
+			Description: "Please write all answers and cover letters in your own words without AI.",
+		},
+	})
+
+	schemaJSON := `{"ats":"ashby","fields":[{"path":"q_github","title":"GitHub URL","type":"String","required":false},{"path":"q_why","title":"Why Acme?","type":"LongText","required":true}]}`
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{
+		FormSchemaJSON: &schemaJSON,
+		Answers: map[string]any{
+			"q_github": "https://github.com/janedoe",
+			"q_why":    "Existing carefully edited essay answer",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpsertApplication(2, store.ApplicationPatch{
+		Answers: map[string]any{"q_github": "https://github.com/janedoe"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenCfg config.LLMConfig
+	var seenUser string
+	var callCount int
+	svc := &Service{
+		Store: st,
+		Paths: paths,
+		FetchFormFunc: func(ctx context.Context, rawURL string) (*apply.FormFetchResult, error) {
+			return &apply.FormFetchResult{ResolvedURL: rawURL, ATS: "greenhouse"}, nil
+		},
+		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+			callCount++
+			seenCfg = cfg
+			seenUser = user
+			return `{"cover_letter":"Dear Hiring Team,\n\nI built a high-throughput Go SQLite sync service and would love to help Acme scale.","notes":"Grounded in dossier.md"}`, nil
+		},
+	}
+
+	// 1. Cover letter mode uses strong [essay] model, loads dossier + voice template, saves cover_letter, preserves all answers.
+	res, err := svc.PrepareJobWithOptions(context.Background(), 1, PrepareOptions{Mode: ModeCoverLetter})
+	if err != nil {
+		t.Fatalf("PrepareJobWithOptions(cover_letter): %v", err)
+	}
+	if callCount != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", callCount)
+	}
+	if seenCfg.Provider != "anthropic" || seenCfg.Model != "strong-opus" {
+		t.Fatalf("expected [essay] strong model, got %+v", seenCfg)
+	}
+	if !strings.Contains(seenUser, "VERIFIED DOSSIER") || !strings.Contains(seenUser, "<cover_letter_template>") {
+		t.Fatalf("expected dossier and cover template in prompt")
+	}
+	if res.Mode != ModeCoverLetter || !res.HasCoverLetter || res.AnswerCount != 2 {
+		t.Fatalf("unexpected PrepareResult: %+v", res)
+	}
+	app1, _ := st.GetApplication(1)
+	if app1 == nil || app1.CoverLetter == nil || !strings.Contains(*app1.CoverLetter, "Go SQLite sync service") {
+		t.Fatalf("expected cover_letter saved, got %+v", app1)
+	}
+	var savedAns map[string]any
+	_ = json.Unmarshal([]byte(*app1.AnswersJSON), &savedAns)
+	if savedAns["q_github"] != "https://github.com/janedoe" || savedAns["q_why"] != "Existing carefully edited essay answer" {
+		t.Fatalf("expected ALL existing answers preserved untouched, got %+v", savedAns)
+	}
+
+	// 2. Cover letter mode refuses when strict no-AI attestation is detected.
+	callCount = 0
+	res2, err := svc.PrepareJobWithOptions(context.Background(), 2, PrepareOptions{Mode: ModeCoverLetter})
+	if err != nil {
+		t.Fatalf("PrepareJobWithOptions(cover_letter) no-AI: %v", err)
+	}
+	if callCount != 0 {
+		t.Fatalf("expected LLM NOT called when no-AI attestation present, got %d calls", callCount)
+	}
+	if !res2.NoAIAttestation || res2.Model != "blocked:no-ai" || res2.HasCoverLetter {
+		t.Fatalf("unexpected blocked result: %+v", res2)
+	}
+	app2, _ := st.GetApplication(2)
+	var savedAns2 map[string]any
+	_ = json.Unmarshal([]byte(*app2.AnswersJSON), &savedAns2)
+	if savedAns2["q_github"] != "https://github.com/janedoe" {
+		t.Fatalf("expected existing answer untouched on blocked job, got %+v", savedAns2)
+	}
 }
