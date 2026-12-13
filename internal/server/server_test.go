@@ -2,17 +2,25 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
+	"github.com/moroz/reverse-ats/internal/apply"
+	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/ingest"
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
+	"github.com/moroz/reverse-ats/internal/prepare"
 	"github.com/moroz/reverse-ats/internal/store"
 )
 
@@ -262,5 +270,581 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 	logs := logBuf.String()
 	if !strings.Contains(logs, `"msg":"http request"`) || !strings.Contains(logs, `"path":"/api/jobs/1"`) {
 		t.Fatalf("expected structured slog HTTP request log, got: %s", logs)
+	}
+}
+
+func TestQueueEndpointsAndMetadata(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed 4 jobs:
+	// #1: Alpha (shortlisted, score 88, ashby URL, has form schema + answers)
+	// #2: Beta (shortlisted, score 95, greenhouse URL, no application record yet)
+	// #3: Gamma (applied)
+	// #4: Gamma (shortlisted, score 92 — excluded by default because Gamma has #3 applied)
+	_, err = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/alpha/11111111-1111-1111-1111-111111111111", Title: "Senior Go Engineer", Company: "Alpha", Remote: "remote"},
+		{Source: "greenhouse", URL: "https://boards.greenhouse.io/beta/jobs/22222", Title: "Staff Backend Engineer", Company: "Beta", Remote: "hybrid"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/gamma/33333333-3333-3333-3333-333333333333", Title: "Platform Engineer", Company: "Gamma", Remote: "remote"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/gamma/44444444-4444-4444-4444-444444444444", Title: "Principal Systems Engineer", Company: "Gamma", Remote: "remote"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetStatus(1, model.StatusShortlisted, "cli", "")
+	_ = st.SetStatus(2, model.StatusShortlisted, "cli", "")
+	_ = st.SetStatus(3, model.StatusApplied, "cli", "")
+	_ = st.SetStatus(4, model.StatusShortlisted, "cli", "")
+	_, _ = st.DB.Exec("UPDATE jobs SET score = 88 WHERE id = 1")
+	_, _ = st.DB.Exec("UPDATE jobs SET score = 95 WHERE id = 2")
+	_, _ = st.DB.Exec("UPDATE jobs SET score = 92 WHERE id = 4")
+
+	applyURL := "https://jobs.ashbyhq.com/alpha/11111111-1111-1111-1111-111111111111/application"
+	atsType := "ashby"
+	alias := "alpha@example.dev"
+	ask := "€115,000 gross/yr"
+	cv := "cv-go.pdf"
+	schemaJSON := `{"ats":"ashby","fields":[{"path":"q_why","title":"Why Alpha?","type":"LongText","required":true},{"path":"q_loc","title":"Location","type":"String","required":true}]}`
+	if _, err := st.UpsertApplication(1, store.ApplicationPatch{
+		ApplyURL:       &applyURL,
+		ATSType:        &atsType,
+		EmailAlias:     &alias,
+		SalaryAsk:      &ask,
+		CVVariant:      &cv,
+		FormSchemaJSON: &schemaJSON,
+		Answers:        map[string]any{"q_why": "Love distributed databases"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(st, Options{Host: "127.0.0.1", Port: 4322})
+	h := srv.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		var rBody *strings.Reader
+		if body != "" {
+			rBody = strings.NewReader(body)
+		} else {
+			rBody = strings.NewReader("")
+		}
+		req := httptest.NewRequest(method, "http://127.0.0.1:4322"+path, rBody)
+		req.Host = "127.0.0.1:4322"
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Default GET /api/queue orders by score DESC (#2 score 95, then #1 score 88), skipping active company Gamma (#4).
+	rec := doReq(http.MethodGet, "/api/queue?limit=50", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qResp struct {
+		Items                  []QueueItemView `json:"items"`
+		Total                  int             `json:"total"`
+		ExplicitCount          int             `json:"explicitCount"`
+		ReadyCount             int             `json:"readyCount"`
+		StagedCount            int             `json:"stagedCount"`
+		SkippedActiveCompanies int             `json:"skippedActiveCompanies"`
+		IncludeDuplicates      bool            `json:"includeDuplicates"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if qResp.Total != 2 || qResp.ExplicitCount != 0 || qResp.ReadyCount != 1 || qResp.StagedCount != 1 || qResp.SkippedActiveCompanies != 1 || qResp.IncludeDuplicates {
+		t.Fatalf("unexpected queue summary: %+v", qResp)
+	}
+	if len(qResp.Items) != 2 || qResp.Items[0].ID != 2 || qResp.Items[1].ID != 1 {
+		t.Fatalf("expected order [2, 1], got %+v", qResp.Items)
+	}
+	// Beta (#2) should auto-detect greenhouse ATS from URL even without an application record.
+	if qResp.Items[0].DetectedATS == nil || *qResp.Items[0].DetectedATS != "greenhouse" || qResp.Items[0].Ready {
+		t.Fatalf("unexpected item[0] metadata: %+v", qResp.Items[0])
+	}
+	// Alpha (#1) should carry application summary with form schema + 1 answer + salary ask + email alias + ready=true.
+	it1 := qResp.Items[1]
+	if !it1.Ready || it1.Application == nil || !it1.Application.HasFormSchema || it1.Application.FormFieldCount != 2 || it1.Application.AnswerCount != 1 {
+		t.Fatalf("unexpected item[1] application summary: %+v", it1.Application)
+	}
+	if it1.EffectiveURL == nil || *it1.EffectiveURL != applyURL {
+		t.Fatalf("expected effectiveUrl=%q, got %v", applyURL, it1.EffectiveURL)
+	}
+
+	// 2. POST /api/queue with top=true pins #1 to Q1.
+	rec = doReq(http.MethodPost, "/api/queue", `{"ids":[1],"top":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodGet, "/api/next?limit=50", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/next status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if qResp.ExplicitCount != 1 || len(qResp.Items) != 2 || qResp.Items[0].ID != 1 || !qResp.Items[0].Explicit || qResp.Items[0].QueueRank == nil || *qResp.Items[0].QueueRank != 1 {
+		t.Fatalf("expected #1 pinned at Q1, got %+v", qResp.Items)
+	}
+
+	// 3. PUT /api/queue reorders explicit queue to [2, 1].
+	rec = doReq(http.MethodPut, "/api/queue", `{"ids":[2,1]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodGet, "/api/queue?includeDuplicates=1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?includeDuplicates=1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if qResp.Total != 3 || qResp.ExplicitCount != 2 || !qResp.IncludeDuplicates {
+		t.Fatalf("unexpected includeDuplicates queue summary: %+v", qResp)
+	}
+	if len(qResp.Items) != 3 || qResp.Items[0].ID != 2 || qResp.Items[1].ID != 1 || qResp.Items[2].ID != 4 || !qResp.Items[2].ActiveCompany {
+		t.Fatalf("unexpected includeDuplicates items: %+v", qResp.Items)
+	}
+
+	// 4. GET /api/jobs/1 includes FormFields + QueueRank on detail view.
+	rec = doReq(http.MethodGet, "/api/jobs/1", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs/1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var detail JobDetailView
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if detail.QueueRank == nil || *detail.QueueRank != 2 || detail.Application == nil || !detail.Application.HasFormSchema || len(detail.Application.FormFields) != 2 {
+		t.Fatalf("expected queueRank=2 and 2 form fields on detail, got rank=%v app=%+v", detail.QueueRank, detail.Application)
+	}
+
+	// 5. DELETE /api/queue/2 unpins #2; DELETE /api/queue clears all pins.
+	rec = doReq(http.MethodDelete, "/api/queue/2", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/queue/2 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodGet, "/api/stats", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/stats status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var statsResp struct {
+		QueueCount         int `json:"queueCount"`
+		ExplicitQueueCount int `json:"explicitQueueCount"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &statsResp); err != nil {
+		t.Fatal(err)
+	}
+	if statsResp.QueueCount != 2 || statsResp.ExplicitQueueCount != 1 {
+		t.Fatalf("expected stats queueCount=2 explicitQueueCount=1, got %+v", statsResp)
+	}
+
+	rec = doReq(http.MethodDelete, "/api/queue", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doReq(http.MethodGet, "/api/stats", "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &statsResp); err != nil {
+		t.Fatal(err)
+	}
+	if statsResp.ExplicitQueueCount != 0 {
+		t.Fatalf("expected explicitQueueCount=0 after clear, got %d", statsResp.ExplicitQueueCount)
+	}
+}
+
+func TestServerPrepareJobAPIAndQueueStatus(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/linear/11111111-1111-1111-1111-111111111111", Title: "Senior Go Engineer", Company: "Linear", Location: "Remote", Remote: "remote"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetStatus(1, model.StatusShortlisted, "cli", "")
+
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "applicant-profile.toml"), []byte(`
+fullName = "Jane Doe"
+emailDomain = "example.dev"
+emailMode = "per-company"
+salaryFloorEurYear = 90000
+[salaryTierAnnualEur]
+high = 120000
+mid = 100000
+nl = 95000
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "llm.toml"), []byte(`provider = "openai"
+model = "mock-model"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := config.Paths{
+		Home:        home,
+		ConfigDir:   cfgDir,
+		DataDir:     filepath.Join(home, "data"),
+		RiverDBPath: filepath.Join(home, "data", "river.db"),
+	}
+
+	releaseWorker := make(chan struct{})
+	svc := &prepare.Service{
+		Store: st,
+		Paths: paths,
+		FetchFormFunc: func(ctx context.Context, rawURL string) (*apply.FormFetchResult, error) {
+			<-releaseWorker
+			return &apply.FormFetchResult{
+				ResolvedURL: rawURL + "/application",
+				ATS:         "ashby",
+				Schema: &apply.FormSchema{
+					ATS: "ashby",
+					Fields: []apply.FormField{
+						{Path: "q_why", Title: "Why Linear?", Type: "LongText", Required: true},
+					},
+				},
+			}, nil
+		},
+		CompleteFunc: func(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+			return `{"salary_ask":"€120,000 gross/year","email_alias":"linear@example.dev","answers":{"q_why":"Strong Go background."},"notes":"Ready."}`, nil
+		},
+	}
+
+	q, err := prepare.NewQueue(context.Background(), svc, prepare.QueueOptions{
+		RiverDBPath:       paths.RiverDBPath,
+		FetchPollInterval: 40 * time.Millisecond,
+		FetchCooldown:     20 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	if err := q.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer q.Stop(context.Background())
+
+	srv := New(st, Options{
+		Host:      "127.0.0.1",
+		Port:      4321,
+		Paths:     paths,
+		PrepQueue: q,
+		StaticFS:  fstest.MapFS{"index.html": {Data: []byte("<html></html>")}},
+	})
+	h := srv.Handler()
+
+	doReq := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:4321"+target, nil)
+		req.Host = "127.0.0.1:4321"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. POST /api/jobs/1/prepare enqueues job (202 Accepted).
+	rec := doReq(http.MethodPost, "/api/jobs/1/prepare")
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/jobs/1/prepare status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var enq1 prepare.EnqueueResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &enq1); err != nil {
+		t.Fatal(err)
+	}
+	if enq1.JobID != 1 || enq1.RiverJobID <= 0 || enq1.Duplicate {
+		t.Fatalf("unexpected first enqueue response: %+v", enq1)
+	}
+
+	// 2. Second POST while active deduplicates (200 OK, same riverJobId).
+	rec = doReq(http.MethodPost, "/api/jobs/1/prepare")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second POST /api/jobs/1/prepare status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var enq2 prepare.EnqueueResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &enq2); err != nil {
+		t.Fatal(err)
+	}
+	if !enq2.Duplicate || enq2.RiverJobID != enq1.RiverJobID {
+		t.Fatalf("expected deduplicated enqueue, got %+v vs %+v", enq2, enq1)
+	}
+
+	// 3. GET /api/queue reflects active prepJob status.
+	rec = doReq(http.MethodGet, "/api/queue")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qResp struct {
+		Items []QueueItemView `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &qResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(qResp.Items) != 1 || qResp.Items[0].PrepJob == nil || qResp.Items[0].PrepJob.ID != enq1.RiverJobID {
+		t.Fatalf("expected prepJob on /api/queue item, got %+v", qResp.Items)
+	}
+
+	// 4. Release worker and poll GET /api/jobs/1 until completed & application persisted.
+	close(releaseWorker)
+	deadline := time.Now().Add(5 * time.Second)
+	var finalDetail JobDetailView
+	for time.Now().Before(deadline) {
+		rec = doReq(http.MethodGet, "/api/jobs/1")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/jobs/1 status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &finalDetail); err != nil {
+			t.Fatal(err)
+		}
+		if finalDetail.PrepJob != nil && finalDetail.PrepJob.State == "completed" {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if finalDetail.PrepJob == nil || finalDetail.PrepJob.State != "completed" {
+		t.Fatalf("expected completed prepJob on detail, got %+v", finalDetail.PrepJob)
+	}
+	if finalDetail.Application == nil || finalDetail.Application.SalaryAsk == nil || *finalDetail.Application.SalaryAsk != "€120,000 gross/year" || len(finalDetail.Application.Answers) != 1 {
+		t.Fatalf("expected prepared application answers persisted, got %+v", finalDetail.Application)
+	}
+}
+
+type mockApplier struct {
+	cdpURL  string
+	profile string
+	lastReq *apply.ApplyRequest
+	res     *apply.StageResult
+	err     error
+}
+
+func (m *mockApplier) ApplyJob(_ context.Context, req apply.ApplyRequest) (*apply.StageResult, error) {
+	cp := req
+	m.lastReq = &cp
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.res, nil
+}
+func (m *mockApplier) CDPURL() string         { return m.cdpURL }
+func (m *mockApplier) BrowserProfile() string { return m.profile }
+func (m *mockApplier) Close() error           { return nil }
+
+func TestServerApplyJobEndpointAndMeta(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_, err = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/linear/abc-123", Title: "Senior Go Engineer", Company: "Linear"},
+		{Source: "direct", URL: "https://example.com/placeholder", Title: "Staff Engineer", Company: "NoURLCo"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clear primary_url on job #2 to test 400 handling when no valid apply URL exists.
+	_, err = st.DB.Exec(`UPDATE jobs SET primary_url = '' WHERE id = 2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "config")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "applicant-profile.toml"), []byte(`
+fullName = "Jane Doe"
+emailDomain = "example.dev"
+emailMode = "per-company"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := &mockApplier{
+		cdpURL:  "http://127.0.0.1:9222",
+		profile: "/tmp/test-brave-profile",
+		res: &apply.StageResult{
+			JobID:        1,
+			Company:      "Linear",
+			Title:        "Senior Go Engineer",
+			ATS:          "ashby",
+			ApplyURL:     "https://jobs.ashbyhq.com/linear/abc-123",
+			CVFileName:   "CV_Test_Senior_Go_Engineer_Linear.pdf",
+			FilledCount:  5,
+			ManualCount:  1,
+			ManualFields: []string{"Privacy policy consent"},
+			Fields: []apply.FieldLog{
+				{Status: "ok", Field: "email", Value: "linear@example.dev", Raw: "OK email -> linear@example.dev"},
+				{Status: "manual", Field: "Privacy policy consent", Raw: "MANUAL Privacy policy consent"},
+			},
+			CDPURL: "http://127.0.0.1:9222",
+		},
+	}
+
+	srv := New(st, Options{
+		Host:         "127.0.0.1",
+		Port:         4325,
+		CVNamePrefix: "CV_Test",
+		Paths:        config.Paths{Home: home, ConfigDir: cfgDir},
+		Applier:      mock,
+	})
+	h := srv.Handler()
+
+	doReq := func(method, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:4325"+target, nil)
+		req.Host = "127.0.0.1:4325"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. GET /api/meta exposes applyEnabled, cdpUrl, and browserProfile.
+	rec := doReq(http.MethodGet, "/api/meta")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/meta status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var meta struct {
+		ApplyEnabled   bool   `json:"applyEnabled"`
+		CDPURL         string `json:"cdpUrl"`
+		BrowserProfile string `json:"browserProfile"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.ApplyEnabled || meta.CDPURL != "http://127.0.0.1:9222" || meta.BrowserProfile != "/tmp/test-brave-profile" {
+		t.Fatalf("unexpected /api/meta apply fields: %+v", meta)
+	}
+
+	// 2. POST /api/jobs/1/apply succeeds even without an application record, loading applicant-profile.toml defaults.
+	rec = doReq(http.MethodPost, "/api/jobs/1/apply")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/jobs/1/apply status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var stageRes apply.StageResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &stageRes); err != nil {
+		t.Fatal(err)
+	}
+	if stageRes.JobID != 1 || stageRes.FilledCount != 5 || stageRes.ManualCount != 1 || len(stageRes.ManualFields) != 1 {
+		t.Fatalf("unexpected StageResult: %+v", stageRes)
+	}
+	if mock.lastReq == nil || mock.lastReq.Profile.FullName != "Jane Doe" || mock.lastReq.CVPrefix != "CV_Test" {
+		t.Fatalf("expected applicant profile and CVPrefix passed to Applier, got %+v", mock.lastReq)
+	}
+
+	// 3. 404 when job does not exist.
+	rec = doReq(http.MethodPost, "/api/jobs/999/apply")
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing job, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. 400 when job has no valid apply URL.
+	rec = doReq(http.MethodPost, "/api/jobs/2/apply")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing apply URL, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. 400 for non-numeric job ID.
+	rec = doReq(http.MethodPost, "/api/jobs/abc/apply")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid id, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Propagates applier error as 500 JSON error.
+	mock.err = errors.New("brave CDP unreachable")
+	rec = doReq(http.MethodPost, "/api/jobs/1/apply")
+	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "brave CDP unreachable") {
+		t.Fatalf("expected 500 with applier error, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7. Server without Applier returns 503 and applyEnabled=false in /api/meta.
+	srvDisabled := New(st, Options{Host: "127.0.0.1", Port: 4326})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4326/api/jobs/1/apply", nil)
+	req.Host = "127.0.0.1:4326"
+	rec = httptest.NewRecorder()
+	srvDisabled.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when applier disabled, got %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4326/api/meta", nil)
+	req.Host = "127.0.0.1:4326"
+	rec = httptest.NewRecorder()
+	srvDisabled.Handler().ServeHTTP(rec, req)
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatal(err)
+	}
+	if meta.ApplyEnabled || meta.CDPURL != "" || meta.BrowserProfile != "" {
+		t.Fatalf("expected applyEnabled=false when applier nil, got %+v", meta)
+	}
+}
+
+func TestServerJobCVPathEndpoint(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/linear/1", Title: "Senior Go Engineer", Company: "Linear"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tmp := t.TempDir()
+	cvDir := filepath.Join(tmp, "cv")
+	dataDir := filepath.Join(tmp, "data")
+	cfgDir := filepath.Join(tmp, "config")
+	for _, d := range []string{cvDir, dataDir, cfgDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cvDir, "cv-generic.pdf"), []byte("%PDF-1.4\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := New(st, Options{
+		Host:         "127.0.0.1",
+		Port:         4327,
+		CVNamePrefix: "CV_Jane_Doe",
+		Paths: config.Paths{
+			Home:      tmp,
+			DataDir:   dataDir,
+			ConfigDir: cfgDir,
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4327/api/jobs/1/cv-path", nil)
+	req.Host = "127.0.0.1:4327"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/jobs/1/cv-path status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Path     string `json:"path"`
+		Filename string `json:"filename"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(got.Path) {
+		t.Fatalf("expected absolute path, got %q", got.Path)
+	}
+	if got.Filename != "CV_Jane_Doe_Senior_Go_Engineer_Linear.pdf" {
+		t.Fatalf("unexpected filename %q", got.Filename)
+	}
+	if _, err := os.Stat(got.Path); err != nil {
+		t.Fatalf("expected materialized CV file at %q: %v", got.Path, err)
 	}
 }

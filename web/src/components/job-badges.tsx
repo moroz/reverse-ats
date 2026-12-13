@@ -1,5 +1,7 @@
+import { AlertCircle, Clock, Loader2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import type { RemoteMode, Status, TriageResult } from "@/lib/types";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import type { PrepJobStatus, RemoteMode, Status, TriageResult } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export function scoreTone(score: number | null): string {
@@ -89,6 +91,19 @@ export function SalaryBadge({ salary }: { salary: string }) {
   );
 }
 
+export function QueueRankBadge({ rank }: { rank: number | null | undefined }) {
+  if (rank == null) return null;
+  return (
+    <Badge
+      variant="outline"
+      className="num rounded-md border-violet-500/40 bg-violet-500/12 px-1.5 font-mono text-[11px] font-semibold text-violet-700 dark:border-violet-400/35 dark:bg-violet-500/15 dark:text-violet-300"
+      title={`Explicit queue rank #${rank}`}
+    >
+      Q{rank}
+    </Badge>
+  );
+}
+
 export function CompanyFlags({ prior, open }: { prior: number; open: number }) {
   return (
     <>
@@ -112,4 +127,72 @@ export function CompanyFlags({ prior, open }: { prior: number; open: number }) {
       )}
     </>
   );
+}
+
+export function PrepJobBadge({ job }: { job: PrepJobStatus | null | undefined }) {
+  if (!job) return null;
+
+  if (job.state === "running") {
+    return (
+      <Badge
+        variant="outline"
+        className="rounded-md border-blue-500/40 bg-blue-500/12 px-1.5 font-medium text-blue-700 dark:text-blue-300"
+      >
+        <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
+        Preparing…
+      </Badge>
+    );
+  }
+
+  if (job.state === "available" || job.state === "pending" || job.state === "scheduled") {
+    return (
+      <Badge
+        variant="outline"
+        className="rounded-md border-violet-500/35 bg-violet-500/10 px-1.5 font-medium text-violet-700 dark:text-violet-300"
+      >
+        <Clock className="mr-1 size-3" aria-hidden />
+        Queued
+      </Badge>
+    );
+  }
+
+  if (job.state === "retryable") {
+    const badge = (
+      <Badge
+        variant="outline"
+        className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-medium text-amber-800 dark:text-amber-300"
+      >
+        <Loader2 className="mr-1 size-3 animate-spin" aria-hidden />
+        Retrying ({job.attempt}/{job.maxAttempts})
+      </Badge>
+    );
+    if (!job.lastError) return badge;
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
+        <TooltipContent className="max-w-sm break-words">{job.lastError}</TooltipContent>
+      </Tooltip>
+    );
+  }
+
+  if (job.state === "discarded" || job.state === "cancelled") {
+    const badge = (
+      <Badge
+        variant="outline"
+        className="rounded-md border-rose-500/40 bg-rose-500/12 px-1.5 font-medium text-rose-700 dark:text-rose-300"
+      >
+        <AlertCircle className="mr-1 size-3" aria-hidden />
+        Failed
+      </Badge>
+    );
+    if (!job.lastError) return badge;
+    return (
+      <Tooltip>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
+        <TooltipContent className="max-w-sm break-words">{job.lastError}</TooltipContent>
+      </Tooltip>
+    );
+  }
+
+  return null;
 }

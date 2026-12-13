@@ -1071,6 +1071,45 @@ func (s *Store) GetApplication(jobID int64) (*model.ApplicationRecord, error) {
 	return &a, nil
 }
 
+func (s *Store) GetApplicationsByJobIDs(jobIDs []int64) (map[int64]model.ApplicationRecord, error) {
+	out := make(map[int64]model.ApplicationRecord)
+	if len(jobIDs) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(jobIDs))
+	uniq := make([]any, 0, len(jobIDs))
+	for _, id := range jobIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	ph := make([]string, len(uniq))
+	for i := range uniq {
+		ph[i] = "?"
+	}
+	query := fmt.Sprintf("SELECT %s FROM applications WHERE job_id IN (%s)", applicationSelectCols, strings.Join(ph, ","))
+	rows, err := s.DB.Query(query, uniq...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		a, err := scanApplicationRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out[a.JobID] = a
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListApplications(limit int) ([]model.ApplicationRecord, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
@@ -1182,6 +1221,44 @@ func (s *Store) UpsertApplication(jobID int64, p ApplicationPatch) (*model.Appli
 		return nil, err
 	}
 	return s.GetApplication(jobID)
+}
+
+// GetActiveApplicationCompanies returns the set of company_norm values that currently
+// have an active application (applied, interviewing, or offer).
+func (s *Store) GetActiveApplicationCompanies() (map[string]bool, error) {
+	rows, err := s.DB.Query(`SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var cn string
+		if err := rows.Scan(&cn); err != nil {
+			return nil, err
+		}
+		out[cn] = true
+	}
+	return out, rows.Err()
+}
+
+// CountNextQueue returns the total number of eligible queue jobs and the number with an
+// explicit queue_rank, using the exact same eligibility rules as ListNextQueue.
+func (s *Store) CountNextQueue(includeActiveCompanyDups bool) (total int, explicit int, err error) {
+	dupFilter := ""
+	if !includeActiveCompanyDups {
+		dupFilter = ` AND company_norm NOT IN (
+			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')
+		)`
+	}
+	query := fmt.Sprintf(
+		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN queue_rank IS NOT NULL THEN 1 ELSE 0 END), 0)
+		 FROM jobs
+		 WHERE (status = 'shortlisted' OR (queue_rank IS NOT NULL AND status = 'new'))%s`,
+		dupFilter,
+	)
+	err = s.DB.QueryRow(query).Scan(&total, &explicit)
+	return total, explicit, err
 }
 
 // ListNextQueue returns open candidate jobs ordered by explicit queue_rank ASC first,
@@ -1364,14 +1441,17 @@ func (s *Store) GetStats() (model.PipelineStats, error) {
 	}
 	var actionableInbox int
 	_ = s.DB.QueryRow("SELECT COUNT(*) FROM inbox_items WHERE action_state = 'open'").Scan(&actionableInbox)
+	queueCount, explicitQueueCount, _ := s.CountNextQueue(false)
 	return model.PipelineStats{
-		Counts:            counts,
-		Total:             total,
-		AppliedLast7Days:  applied7d,
-		AddedLast7Days:    added7d,
-		TriagedCount:      triaged,
-		AvgShortlistScore: avgPtr,
-		ActionableInbox:   actionableInbox,
+		Counts:             counts,
+		Total:              total,
+		AppliedLast7Days:   applied7d,
+		AddedLast7Days:     added7d,
+		TriagedCount:       triaged,
+		AvgShortlistScore:  avgPtr,
+		ActionableInbox:    actionableInbox,
+		QueueCount:         queueCount,
+		ExplicitQueueCount: explicitQueueCount,
 	}, nil
 }
 

@@ -44,6 +44,7 @@ export interface JobListView {
   updatedRel: string;
   applied: string | null;
   daysInStage: number | null;
+  queueRank: number | null;
   priorApplications: number;
   otherOpenRoles: number;
 }
@@ -62,6 +63,14 @@ export interface ResolvedAnswer {
   value: unknown;
 }
 
+export interface FormField {
+  path: string;
+  title: string;
+  type: string;
+  required: boolean;
+  options?: string[];
+}
+
 export interface ApplicationView {
   applyUrl: string | null;
   atsType: string | null;
@@ -70,9 +79,132 @@ export interface ApplicationView {
   cvVariant: string | null;
   coverLetter: string | null;
   notes: string | null;
+  hasFormSchema: boolean;
+  formFieldCount: number;
+  formFields?: FormField[];
   answers: ResolvedAnswer[];
   answersRaw?: Record<string, unknown>;
   updatedAt: string;
+}
+
+export interface ApplicationPatch {
+  applyUrl?: string | null;
+  atsType?: string | null;
+  emailAlias?: string | null;
+  salaryAsk?: string | null;
+  cvVariant?: string | null;
+  coverLetter?: string | null;
+  notes?: string | null;
+  answers?: Record<string, unknown>;
+  replaceAnswers?: boolean;
+}
+
+export interface QueueApplicationSummary {
+  applyUrl: string | null;
+  atsType: string | null;
+  emailAlias: string | null;
+  salaryAsk: string | null;
+  cvVariant: string | null;
+  hasFormSchema: boolean;
+  formFieldCount: number;
+  answerCount: number;
+  hasCoverLetter: boolean;
+  hasNotes: boolean;
+  updatedAt: string;
+}
+
+export type PrepJobState =
+  | "available"
+  | "pending"
+  | "running"
+  | "scheduled"
+  | "retryable"
+  | "completed"
+  | "discarded"
+  | "cancelled";
+
+export interface PrepJobStatus {
+  id: number;
+  state: PrepJobState;
+  attempt: number;
+  maxAttempts: number;
+  lastError?: string;
+  createdAt: string;
+  attemptedAt?: string | null;
+  finalizedAt?: string | null;
+}
+
+export interface PrepareJobResponse {
+  jobId: number;
+  riverJobId: number;
+  state: PrepJobState;
+  duplicate: boolean;
+  prepJob: PrepJobStatus | null;
+}
+
+export interface ApplyFieldLog {
+  status: "ok" | "manual" | "info";
+  field: string;
+  value?: string;
+  raw: string;
+}
+
+export interface ApplyStageResult {
+  jobId: number;
+  company: string;
+  title: string;
+  ats: string;
+  applyUrl: string;
+  cvFileName: string;
+  cvPath?: string;
+  filledCount: number;
+  manualCount: number;
+  manualFields: string[];
+  fields: ApplyFieldLog[];
+  warning?: string;
+  cdpUrl: string;
+}
+
+export interface JobCVPathResponse {
+  path: string;
+  filename: string;
+}
+
+export function isPrepJobActive(job: PrepJobStatus | null | undefined): boolean {
+  if (!job) return false;
+  return (
+    job.state === "available" ||
+    job.state === "pending" ||
+    job.state === "running" ||
+    job.state === "scheduled" ||
+    job.state === "retryable"
+  );
+}
+
+export function isPrepJobFailed(job: PrepJobStatus | null | undefined): boolean {
+  if (!job) return false;
+  return job.state === "discarded" || job.state === "cancelled";
+}
+
+export interface QueueItemView extends JobListView {
+  position: number;
+  explicit: boolean;
+  effectiveUrl: string | null;
+  detectedAts: string | null;
+  activeCompany: boolean;
+  ready: boolean;
+  application: QueueApplicationSummary | null;
+  prepJob: PrepJobStatus | null;
+}
+
+export interface QueueResponse {
+  items: QueueItemView[];
+  total: number;
+  explicitCount: number;
+  readyCount: number;
+  stagedCount: number;
+  skippedActiveCompanies: number;
+  includeDuplicates: boolean;
 }
 
 export interface JobDetailView extends JobListView {
@@ -85,6 +217,7 @@ export interface JobDetailView extends JobListView {
   sightings: Array<{ id: number; source: string; url: string | null; rawUrl: string; seen: string }>;
   emails?: InboxItemView[];
   application: ApplicationView | null;
+  prepJob: PrepJobStatus | null;
   related: { prior: RelatedJobView[]; open: RelatedJobView[] };
 }
 
@@ -107,6 +240,8 @@ export interface StatsResponse {
   triagedCount: number;
   avgShortlistScore: number | null;
   actionableInbox: number;
+  queueCount: number;
+  explicitQueueCount: number;
   tabs: Record<TabKey, number>;
 }
 
@@ -199,6 +334,11 @@ export interface PipelineResponse {
 export interface MetaResponse {
   cvNamePrefix: string;
   backend: string;
+  syncCapable?: boolean;
+  prepEnabled?: boolean;
+  applyEnabled?: boolean;
+  cdpUrl?: string;
+  browserProfile?: string;
   version: string;
 }
 

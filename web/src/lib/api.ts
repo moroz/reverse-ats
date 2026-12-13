@@ -1,13 +1,18 @@
 import type {
+  ApplicationPatch,
+  ApplyStageResult,
   InboxDashboardResponse,
   InboxEmailView,
   InboxItemView,
   InboxReclassifyResponse,
   InboxScanResponse,
+  JobCVPathResponse,
   JobDetailView,
   JobsPageResponse,
   MetaResponse,
   PipelineResponse,
+  PrepareJobResponse,
+  QueueResponse,
   StatsResponse,
   Status,
 } from "./types";
@@ -27,6 +32,18 @@ export const api = {
   meta: () => call<MetaResponse>("/api/meta"),
   stats: () => call<StatsResponse>("/api/stats"),
   jobs: (search: string) => call<JobsPageResponse>(`/api/jobs${search ? `?${search.replace(/^\?/, "")}` : ""}`),
+  queue: (opts: { limit?: number; includeDuplicates?: boolean } = {}) => {
+    const sp = new URLSearchParams();
+    if (opts.limit) sp.set("limit", String(opts.limit));
+    if (opts.includeDuplicates) sp.set("includeDuplicates", "1");
+    const qs = sp.toString();
+    return call<QueueResponse>(`/api/queue${qs ? `?${qs}` : ""}`);
+  },
+  setQueue: (ids: number[]) => call<{ count: number }>("/api/queue", { method: "PUT", body: JSON.stringify({ ids }) }),
+  addToQueue: (ids: number[], top = false) =>
+    call<{ count: number }>("/api/queue", { method: "POST", body: JSON.stringify({ ids, top }) }),
+  removeFromQueue: (id: number) => call<{ removed: number }>(`/api/queue/${id}`, { method: "DELETE" }),
+  clearQueue: () => call<{ cleared: boolean }>("/api/queue", { method: "DELETE" }),
   pipeline: (showClosed: boolean) => call<PipelineResponse>(`/api/pipeline${showClosed ? "?closed=1" : ""}`),
   inbox: () => call<InboxDashboardResponse>("/api/inbox"),
   inboxEmail: (id: number) => call<InboxEmailView>(`/api/inbox/${id}/email`),
@@ -36,6 +53,11 @@ export const api = {
     call<InboxScanResponse>("/api/inbox/scan", { method: "POST", body: JSON.stringify(opts) }),
   reclassifyInbox: () => call<InboxReclassifyResponse>("/api/inbox/reclassify", { method: "POST" }),
   job: (id: number) => call<JobDetailView>(`/api/jobs/${id}`),
+  prepareJob: (id: number) => call<PrepareJobResponse>(`/api/jobs/${id}/prepare`, { method: "POST" }),
+  applyJob: (id: number) => call<ApplyStageResult>(`/api/jobs/${id}/apply`, { method: "POST" }),
+  ensureCvPath: (id: number) => call<JobCVPathResponse>(`/api/jobs/${id}/cv-path`, { method: "POST" }),
+  upsertApplication: (id: number, patch: ApplicationPatch) =>
+    call<JobDetailView>(`/api/jobs/${id}/application`, { method: "PUT", body: JSON.stringify(patch) }),
   setStatus: (id: number, status: Status, note?: string) =>
     call<JobDetailView>(`/api/jobs/${id}/status`, { method: "PATCH", body: JSON.stringify({ status, note }) }),
   addNote: (id: number, text: string) =>

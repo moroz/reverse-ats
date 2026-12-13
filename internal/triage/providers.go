@@ -100,8 +100,18 @@ func sanitizedChildEnv(environ []string) []string {
 	return out
 }
 
+// CompleteOptions tunes a single LLM completion call.
+type CompleteOptions struct {
+	MaxTokens int
+}
+
 // Complete sends a system + user prompt to the configured LLM provider.
 func Complete(ctx context.Context, cfg config.LLMConfig, system, user string) (string, error) {
+	return CompleteWithOptions(ctx, cfg, system, user, CompleteOptions{})
+}
+
+// CompleteWithOptions sends a system + user prompt to the configured LLM provider with optional overrides.
+func CompleteWithOptions(ctx context.Context, cfg config.LLMConfig, system, user string, opts CompleteOptions) (string, error) {
 	timeout := 180 * time.Second
 	if cfg.TimeoutMs > 0 {
 		timeout = time.Duration(cfg.TimeoutMs) * time.Millisecond
@@ -111,6 +121,10 @@ func Complete(ctx context.Context, cfg config.LLMConfig, system, user string) (s
 
 	secrets := config.LoadSecrets()
 	client := &http.Client{Timeout: timeout}
+	maxTokens := opts.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = 1200
+	}
 
 	switch cfg.Provider {
 	case "anthropic":
@@ -132,7 +146,7 @@ func Complete(ctx context.Context, cfg config.LLMConfig, system, user string) (s
 		}
 		payload := map[string]any{
 			"model":      modelName,
-			"max_tokens": 1200,
+			"max_tokens": maxTokens,
 			"system":     system,
 			"messages":   []map[string]string{{"role": "user", "content": user}},
 		}

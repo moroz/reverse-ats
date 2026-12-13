@@ -1,9 +1,31 @@
-import { useState } from "react";
-import { AlertTriangle, Check, Copy, ExternalLink, History, MailOpen, MessageSquarePlus, Minus, Plus } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  AppWindow,
+  Check,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  FileCheck2,
+  History,
+  Loader2,
+  MailOpen,
+  MessageSquarePlus,
+  Minus,
+  Pencil,
+  Pin,
+  PinOff,
+  Plus,
+  RotateCw,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
@@ -12,16 +34,27 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { Link, useRouter } from "@/lib/router";
 import { cvFilename } from "@/lib/safe";
-import { STATUSES, type InboxItemView, type JobDetailView, type RelatedJobView, type Status } from "@/lib/types";
+import {
+  isPrepJobActive,
+  isPrepJobFailed,
+  STATUSES,
+  type ApplicationPatch,
+  type ApplyStageResult,
+  type InboxItemView,
+  type JobDetailView,
+  type RelatedJobView,
+  type Status,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { EmailViewerDialog, InboxLabelBadge } from "./EmailViewerDialog";
-import { RemotePill, SalaryBadge, ScoreBadge, StatusBadge, VerdictPill } from "./job-badges";
+import { PrepJobBadge, QueueRankBadge, RemotePill, SalaryBadge, ScoreBadge, StatusBadge, VerdictPill } from "./job-badges";
 import { useToast } from "./Toast";
 
 const QUICK: Array<{ status: Status; label: string }> = [
   { status: "applied", label: "Mark applied" },
   { status: "interviewing", label: "Interviewing" },
   { status: "rejected", label: "Rejected" },
+  { status: "closed", label: "Closed" },
   { status: "ghosted", label: "Ghosted" },
   { status: "skipped", label: "Skip" },
 ];
@@ -48,11 +81,15 @@ export function JobDetailPanel({
   cvNamePrefix = "CV",
   onChanged,
   headingLevel = 2,
+  stageResult: externalStageResult,
+  onStageResult,
 }: {
   job: JobDetailView;
   cvNamePrefix?: string;
   onChanged?: (j: JobDetailView) => void;
   headingLevel?: 1 | 2;
+  stageResult?: ApplyStageResult | null;
+  onStageResult?: (res: ApplyStageResult | null) => void;
 }) {
   const Heading = headingLevel === 1 ? "h1" : "h2";
   const { refresh } = useRouter();
@@ -63,15 +100,148 @@ export function JobDetailPanel({
   const [statusNote, setStatusNote] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [prepSubmitting, setPrepSubmitting] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [localStageResult, setLocalStageResult] = useState<ApplyStageResult | null>(null);
   const [viewingEmail, setViewingEmail] = useState<InboxItemView | null>(null);
   const [showCoverLetter, setShowCoverLetter] = useState(false);
+  const [editingApp, setEditingApp] = useState(false);
 
   if (job !== prevJob) {
+    const jobChanged = job.id !== prevJob.id;
     setPrevJob(job);
     setCurrent(job);
     setStatusDraft(job.status);
+    setEditingApp(false);
+    if (jobChanged) {
+      setLocalStageResult(null);
+    }
   }
   const j = current;
+  const effectiveApplyUrl = j.application?.applyUrl || j.url;
+  const activeStageResult =
+    externalStageResult !== undefined
+      ? externalStageResult && externalStageResult.jobId === j.id
+        ? externalStageResult
+        : null
+      : localStageResult && localStageResult.jobId === j.id
+        ? localStageResult
+        : null;
+  const prepActive = isPrepJobActive(j.prepJob);
+  const prepFailed = isPrepJobFailed(j.prepJob);
+  const prepRetryable = j.prepJob?.state === "retryable";
+  const statusRef = useRef(j.status);
+  statusRef.current = j.status;
+  const lastFocusRefreshRef = useRef(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const jobId = j.id;
+    const syncOnReturn = async () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastFocusRefreshRef.current < 600) return;
+      lastFocusRefreshRef.current = now;
+      try {
+        const next = await api.job(jobId);
+        if (cancelled) return;
+        const statusChanged = next.status !== statusRef.current;
+        setCurrent(next);
+        setStatusDraft(next.status);
+        onChanged?.(next);
+        if (statusChanged) {
+          refresh();
+        }
+      } catch {
+        // Ignore transient errors on focus refresh.
+      }
+    };
+    const onFocus = () => {
+      void syncOnReturn();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void syncOnReturn();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [j.id, onChanged, refresh]);
+
+  useEffect(() => {
+    if (!prepActive) return;
+    let cancelled = false;
+    const jobId = j.id;
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api.job(jobId);
+        if (cancelled) return;
+        setCurrent(next);
+        setStatusDraft(next.status);
+        onChanged?.(next);
+        if (!isPrepJobActive(next.prepJob)) {
+          refresh();
+          if (next.prepJob?.state === "completed") {
+            toast(`Prepared application for #${next.id} ${next.company}`);
+          } else if (isPrepJobFailed(next.prepJob)) {
+            toast(`Preparation failed for #${next.id} ${next.company}`, "error");
+          }
+        }
+      } catch {
+        // Ignore transient poll errors; next tick retries.
+      }
+    }, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [prepActive, j.id, onChanged, refresh, toast]);
+
+  async function applyInBrave() {
+    setApplying(true);
+    try {
+      const res = await api.applyJob(j.id);
+      setLocalStageResult(res);
+      onStageResult?.(res);
+      toast(
+        `Staged #${res.jobId} ${res.company} in Brave (${res.filledCount} filled, ${res.manualCount} manual)`,
+      );
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setApplying(false);
+    }
+  }
+
+  function dismissStageResult() {
+    setLocalStageResult(null);
+    onStageResult?.(null);
+  }
+
+  async function prepareWithAI() {
+    setPrepSubmitting(true);
+    try {
+      const res = await api.prepareJob(j.id);
+      const next: JobDetailView = { ...j, prepJob: res.prepJob ?? j.prepJob };
+      setCurrent(next);
+      onChanged?.(next);
+      if (res.duplicate && res.state !== "available") {
+        toast(`#${j.id} ${j.company} preparation is already ${res.state}`);
+      } else {
+        toast(`Queued AI preparation for #${j.id} ${j.company}`);
+      }
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setPrepSubmitting(false);
+    }
+  }
 
   async function run(p: Promise<JobDetailView>, msg: string) {
     setBusy(true);
@@ -95,18 +265,48 @@ export function JobDetailPanel({
     if (await run(api.setStatus(j.id, status, n), `#${j.id} → ${status}`)) setStatusNote("");
   }
 
-  async function copyCvName() {
-    const name = cvFilename(j.title, j.company, cvNamePrefix);
+  async function toggleQueuePin() {
+    setBusy(true);
     try {
-      await navigator.clipboard.writeText(name);
-      toast(`Copied ${name}`);
+      if (j.queueRank != null) {
+        await api.removeFromQueue(j.id);
+        toast(`Removed #${j.id} from explicit queue`);
+      } else {
+        await api.addToQueue([j.id], true);
+        toast(`Pinned #${j.id} to top of queue`);
+      }
+      const next = await api.job(j.id);
+      setCurrent(next);
+      onChanged?.(next);
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyText(text: string, label?: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(label ? `Copied ${label}` : `Copied ${text}`);
     } catch {
-      toast(name);
+      toast(text);
+    }
+  }
+
+  async function copyCvPath() {
+    try {
+      const res = await api.ensureCvPath(j.id);
+      await copyText(res.path);
+    } catch (e) {
+      toast((e as Error).message, "error");
     }
   }
 
   const t = j.triage;
   const cvName = cvFilename(j.title, j.company, cvNamePrefix);
+  const isOpenRole = j.status === "new" || j.status === "shortlisted";
 
   return (
     <article className="flex flex-col pb-10">
@@ -117,6 +317,7 @@ export function JobDetailPanel({
             <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
               <span className="font-semibold text-foreground">{j.company}</span>
               <span className="num text-xs">#{j.id}</span>
+              <QueueRankBadge rank={j.queueRank} />
               <StatusBadge status={j.status} />
             </div>
             <Heading className="mt-0.5 text-lg leading-snug font-semibold text-balance">{j.title}</Heading>
@@ -132,13 +333,23 @@ export function JobDetailPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {j.application?.applyUrl || j.url ? (
-            <Button size="sm" asChild>
-              <a href={(j.application?.applyUrl ?? j.url)!} target="_blank" rel="noopener noreferrer">
-                Apply <ExternalLink className="size-3.5" aria-hidden />
-                <span className="sr-only">(opens in new tab)</span>
-              </a>
-            </Button>
+          {effectiveApplyUrl ? (
+            <>
+              <Button type="button" size="sm" disabled={busy || applying} onClick={applyInBrave}>
+                {applying ? (
+                  <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                ) : (
+                  <AppWindow className="size-3.5" aria-hidden />
+                )}
+                {applying ? "Staging in Brave…" : "Apply in Brave"}
+              </Button>
+              <Button variant="outline" size="sm" asChild>
+                <a href={effectiveApplyUrl} target="_blank" rel="noopener noreferrer">
+                  Open URL <ExternalLink className="size-3.5" aria-hidden />
+                  <span className="sr-only">(opens in new tab)</span>
+                </a>
+              </Button>
+            </>
           ) : (
             <Badge variant="destructive">No safe http(s) URL</Badge>
           )}
@@ -147,13 +358,26 @@ export function JobDetailPanel({
               {q.label}
             </Button>
           ))}
+          {isOpenRole && (
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={toggleQueuePin}>
+              {j.queueRank != null ? (
+                <>
+                  <PinOff className="size-3.5" aria-hidden /> Unpin Q{j.queueRank}
+                </>
+              ) : (
+                <>
+                  <Pin className="size-3.5" aria-hidden /> Pin to top
+                </>
+              )}
+            </Button>
+          )}
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button type="button" variant="secondary" size="sm" onClick={copyCvName}>
-                <Copy className="size-3.5" aria-hidden /> CV filename
+              <Button type="button" variant="secondary" size="sm" onClick={copyCvPath}>
+                <Copy className="size-3.5" aria-hidden /> Copy CV path
               </Button>
             </TooltipTrigger>
-            <TooltipContent>{cvName}</TooltipContent>
+            <TooltipContent>Materialize {cvName} and copy full path for file picker</TooltipContent>
           </Tooltip>
         </div>
 
@@ -188,6 +412,84 @@ export function JobDetailPanel({
             <Check className="size-3.5" aria-hidden /> Update
           </Button>
         </form>
+
+        {activeStageResult && (
+          <Alert className="border-emerald-500/35 bg-emerald-500/8">
+            <CheckCircle2 className="size-4 text-emerald-600 dark:text-emerald-400" aria-hidden />
+            <AlertTitle className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span>Staged in Brave</span>
+                {activeStageResult.ats && (
+                  <Badge variant="secondary" className="rounded px-1.5 font-mono text-[10px] uppercase">
+                    {activeStageResult.ats}
+                  </Badge>
+                )}
+                <Badge
+                  variant="outline"
+                  className="num rounded border-emerald-500/35 bg-emerald-500/10 px-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                >
+                  {activeStageResult.filledCount} filled
+                </Badge>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "num rounded px-1.5 text-[11px] font-medium",
+                    activeStageResult.manualCount > 0
+                      ? "border-amber-500/40 bg-amber-500/12 text-amber-800 dark:text-amber-300"
+                      : "text-muted-foreground",
+                  )}
+                >
+                  {activeStageResult.manualCount} manual
+                </Badge>
+              </div>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="size-5 text-muted-foreground"
+                onClick={dismissStageResult}
+                aria-label="Dismiss Brave staging summary"
+              >
+                <X className="size-3" aria-hidden />
+              </Button>
+            </AlertTitle>
+            <AlertDescription className="mt-1.5 space-y-2 text-xs text-foreground/90">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+                {(activeStageResult.cvPath || activeStageResult.cvFileName) && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      activeStageResult.cvPath
+                        ? copyText(activeStageResult.cvPath)
+                        : copyCvPath()
+                    }
+                    className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-accent"
+                    title={activeStageResult.cvPath ? `Copy full path: ${activeStageResult.cvPath}` : "Copy full CV path"}
+                  >
+                    CV: {activeStageResult.cvPath || activeStageResult.cvFileName}
+                    <Copy className="size-2.5 text-muted-foreground" aria-hidden />
+                  </button>
+                )}
+                <span>Review in Brave and click Submit — status will update to applied automatically on confirmation.</span>
+              </div>
+              {activeStageResult.warning && (
+                <div className="rounded border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-amber-900 dark:text-amber-200">
+                  {activeStageResult.warning}
+                </div>
+              )}
+              {activeStageResult.manualFields.length > 0 && (
+                <div className="space-y-1">
+                  <div className="font-medium text-foreground">Complete in Brave before submitting:</div>
+                  <ul className="list-disc space-y-0.5 pl-4 text-foreground/90">
+                    {activeStageResult.manualFields.map((mf, i) => (
+                      <li key={i}>{mf}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </AlertDescription>
+          </Alert>
+        )}
       </div>
 
       <CompanyHistory company={j.company} prior={j.related.prior} open={j.related.open} />
@@ -268,11 +570,112 @@ export function JobDetailPanel({
         )}
       </Section>
 
-      {j.application && (
-        <Section
-          title="Application record"
-          right={<span className="num text-xs text-muted-foreground">updated {j.application.updatedAt}</span>}
-        >
+      <Section
+        title="Application record"
+        right={
+          <div className="flex flex-wrap items-center gap-2">
+            <PrepJobBadge job={j.prepJob} />
+            {j.application && (
+              <span className="num text-xs text-muted-foreground">updated {j.application.updatedAt}</span>
+            )}
+            {!editingApp && (
+              <>
+                {effectiveApplyUrl && (
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    className="h-6 px-2 text-xs"
+                    disabled={busy || applying}
+                    onClick={applyInBrave}
+                  >
+                    {applying ? (
+                      <Loader2 className="size-3 animate-spin" aria-hidden />
+                    ) : (
+                      <AppWindow className="size-3" aria-hidden />
+                    )}
+                    {applying ? "Staging…" : "Apply in Brave"}
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant={j.application ? "outline" : "default"}
+                  size="sm"
+                  className="h-6 px-2 text-xs"
+                  disabled={busy || prepSubmitting || (prepActive && !prepRetryable)}
+                  onClick={prepareWithAI}
+                >
+                  {prepSubmitting || (prepActive && !prepRetryable) ? (
+                    <Loader2 className="size-3 animate-spin" aria-hidden />
+                  ) : prepFailed || prepRetryable ? (
+                    <RotateCw className="size-3" aria-hidden />
+                  ) : (
+                    <Sparkles className="size-3" aria-hidden />
+                  )}
+                  {prepActive && !prepRetryable
+                    ? j.prepJob?.state === "running"
+                      ? "Preparing…"
+                      : "Queued…"
+                    : prepFailed || prepRetryable
+                      ? "Retry prepare"
+                      : j.application
+                        ? "Re-prepare"
+                        : "Prepare with AI"}
+                </Button>
+                <Button type="button" variant="outline" size="sm" className="h-6 px-2 text-xs" onClick={() => setEditingApp(true)}>
+                  <Pencil className="size-3" aria-hidden />
+                  {j.application ? "Edit" : "Manual edit"}
+                </Button>
+              </>
+            )}
+          </div>
+        }
+      >
+        {(prepFailed || prepRetryable) && j.prepJob?.lastError && (
+          <Alert
+            variant={prepFailed ? "destructive" : "default"}
+            className={cn(
+              "mb-3",
+              prepFailed
+                ? "border-destructive/40 bg-destructive/5"
+                : "border-amber-500/40 bg-amber-500/8 text-amber-900 dark:text-amber-200",
+            )}
+          >
+            <AlertTriangle className="size-4" aria-hidden />
+            <AlertTitle className="flex items-center justify-between gap-2 text-xs font-semibold">
+              <span>
+                {prepFailed
+                  ? `Preparation failed after ${j.prepJob.attempt}/${j.prepJob.maxAttempts} attempt(s)`
+                  : `Preparation error on attempt ${j.prepJob.attempt}/${j.prepJob.maxAttempts} — retrying`}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-xs"
+                disabled={prepSubmitting}
+                onClick={prepareWithAI}
+              >
+                <RotateCw className="size-3" aria-hidden />
+                {prepRetryable ? "Retry now" : "Retry"}
+              </Button>
+            </AlertTitle>
+            <AlertDescription className="mt-1 font-mono text-xs break-words">
+              {j.prepJob.lastError}
+            </AlertDescription>
+          </Alert>
+        )}
+        {editingApp ? (
+          <ApplicationEditor
+            job={j}
+            busy={busy}
+            onCancel={() => setEditingApp(false)}
+            onSave={async (patch) => {
+              const ok = await run(api.upsertApplication(j.id, patch), `Saved application prep for #${j.id}`);
+              if (ok) setEditingApp(false);
+            }}
+          />
+        ) : j.application ? (
           <div className="space-y-3 text-sm">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               {j.application.atsType && (
@@ -280,20 +683,47 @@ export function JobDetailPanel({
                   {j.application.atsType}
                 </Badge>
               )}
-              {j.application.emailAlias && (
-                <Badge variant="outline" className="rounded-md px-2 font-mono">
-                  {j.application.emailAlias}
+              {j.application.hasFormSchema && (
+                <Badge
+                  variant="outline"
+                  className="rounded-md border-sky-500/35 bg-sky-500/10 px-2 font-medium text-sky-700 dark:text-sky-300"
+                >
+                  <FileCheck2 className="mr-1 size-3" aria-hidden />
+                  Schema{j.application.formFieldCount > 0 ? ` (${j.application.formFieldCount})` : ""}
                 </Badge>
+              )}
+              {j.application.emailAlias && (
+                <button
+                  type="button"
+                  onClick={() => copyText(j.application!.emailAlias!, "email alias")}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono transition-colors hover:bg-accent"
+                  title="Click to copy email alias"
+                >
+                  {j.application.emailAlias}
+                  <Copy className="size-3 text-muted-foreground" aria-hidden />
+                </button>
               )}
               {j.application.salaryAsk && (
-                <Badge variant="outline" className="rounded-md border-emerald-500/35 bg-emerald-500/10 px-2 font-medium text-emerald-700 dark:text-emerald-300">
+                <button
+                  type="button"
+                  onClick={() => copyText(j.application!.salaryAsk!, "salary ask")}
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-700 transition-colors hover:bg-emerald-500/18 dark:text-emerald-300"
+                  title="Click to copy salary ask"
+                >
                   Ask: {j.application.salaryAsk}
-                </Badge>
+                  <Copy className="size-3 opacity-70" aria-hidden />
+                </button>
               )}
               {j.application.cvVariant && (
-                <Badge variant="outline" className="rounded-md px-2 font-mono text-muted-foreground">
-                  {j.application.cvVariant}
-                </Badge>
+                <button
+                  type="button"
+                  onClick={copyCvPath}
+                  className="inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  title="Click to copy full absolute CV path for file picker"
+                >
+                  CV: {j.application.cvVariant}
+                  <Copy className="size-3 text-muted-foreground" aria-hidden />
+                </button>
               )}
               {j.application.applyUrl && (
                 <a
@@ -319,34 +749,84 @@ export function JobDetailPanel({
                   Submitted / prepared answers ({j.application.answers.length})
                 </div>
                 <dl className="divide-y rounded-md border">
-                  {j.application.answers.map((ans) => (
-                    <div key={ans.key} className="space-y-1 px-3 py-2.5">
-                      <dt className="text-xs font-semibold text-foreground">{ans.question}</dt>
-                      <dd className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground/90 select-text">
-                        {typeof ans.value === "boolean"
+                  {j.application.answers.map((ans) => {
+                    const formatted =
+                      typeof ans.value === "boolean"
+                        ? ans.value
+                          ? "Yes"
+                          : "No"
+                        : typeof ans.value === "string"
                           ? ans.value
-                            ? "Yes"
-                            : "No"
-                          : typeof ans.value === "string"
-                            ? ans.value
-                            : JSON.stringify(ans.value)}
-                      </dd>
-                    </div>
-                  ))}
+                          : JSON.stringify(ans.value);
+                    return (
+                      <div key={ans.key} className="space-y-1 px-3 py-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <dt className="text-xs font-semibold text-foreground">{ans.question}</dt>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            className="size-6 shrink-0 text-muted-foreground"
+                            onClick={() => copyText(formatted, "answer")}
+                            aria-label={`Copy answer for ${ans.question}`}
+                          >
+                            <Copy className="size-3" aria-hidden />
+                          </Button>
+                        </div>
+                        <dd className="text-sm leading-relaxed break-words whitespace-pre-wrap text-foreground/90 select-text">
+                          {formatted}
+                        </dd>
+                      </div>
+                    );
+                  })}
                 </dl>
               </div>
             )}
 
+            {(() => {
+              const answeredKeys = new Set((j.application?.answers ?? []).map((a) => a.key));
+              const unanswered = (j.application?.formFields ?? []).filter((f) => !answeredKeys.has(f.path));
+              if (!unanswered.length) return null;
+              return (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-medium text-muted-foreground">
+                    Unanswered form questions ({unanswered.length})
+                  </div>
+                  <ul className="divide-y rounded-md border bg-muted/15 text-xs">
+                    {unanswered.map((f) => (
+                      <li key={f.path} className="flex items-center justify-between gap-2 px-3 py-1.5">
+                        <span className="min-w-0 truncate text-foreground/90">
+                          {f.title || f.path}
+                          {f.required && <span className="ml-1 text-destructive">*</span>}
+                        </span>
+                        <span className="shrink-0 font-mono text-[11px] text-muted-foreground">{f.type}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              );
+            })()}
+
             {j.application.coverLetter && (
               <div>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setShowCoverLetter((v) => !v)}
-                >
-                  {showCoverLetter ? "Hide cover letter" : "Show cover letter"}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setShowCoverLetter((v) => !v)}
+                  >
+                    {showCoverLetter ? "Hide cover letter" : "Show cover letter"}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => copyText(j.application!.coverLetter!, "cover letter")}
+                  >
+                    <Copy className="size-3.5" aria-hidden /> Copy
+                  </Button>
+                </div>
                 {showCoverLetter && (
                   <div className="mt-2 rounded-md border bg-muted/20 p-3 text-sm leading-relaxed whitespace-pre-wrap select-text">
                     {j.application.coverLetter}
@@ -355,8 +835,13 @@ export function JobDetailPanel({
               </div>
             )}
           </div>
-        </Section>
-      )}
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            No application metadata or prepared answers staged yet. Click <span className="font-medium text-foreground">Prepare with AI</span> or run{" "}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono text-xs">jobhunt app prepare {j.id}</code>.
+          </p>
+        )}
+      </Section>
 
       {!!j.emails?.length && (
         <Section title={`Emails (${j.emails.length})`}>
@@ -536,5 +1021,277 @@ function RelatedList({ rows }: { rows: RelatedJobView[] }) {
         </li>
       ))}
     </ul>
+  );
+}
+
+interface AnswerDraft {
+  id: string;
+  key: string;
+  label: string;
+  value: string;
+  originalType?: "boolean" | "json" | "string";
+}
+
+function buildInitialAnswerDrafts(job: JobDetailView): AnswerDraft[] {
+  const drafts: AnswerDraft[] = [];
+  const seen = new Set<string>();
+  for (const ans of job.application?.answers ?? []) {
+    seen.add(ans.key);
+    let valueStr = "";
+    let originalType: AnswerDraft["originalType"] = "string";
+    if (typeof ans.value === "boolean") {
+      valueStr = ans.value ? "true" : "false";
+      originalType = "boolean";
+    } else if (typeof ans.value === "string") {
+      valueStr = ans.value;
+    } else if (ans.value != null) {
+      valueStr = JSON.stringify(ans.value);
+      originalType = "json";
+    }
+    drafts.push({
+      id: `existing-${ans.key}`,
+      key: ans.key,
+      label: ans.question,
+      value: valueStr,
+      originalType,
+    });
+  }
+  for (const f of job.application?.formFields ?? []) {
+    if (seen.has(f.path)) continue;
+    drafts.push({
+      id: `schema-${f.path}`,
+      key: f.path,
+      label: f.title ? `${f.title}${f.required ? " *" : ""}` : f.path,
+      value: "",
+      originalType: "string",
+    });
+  }
+  return drafts;
+}
+
+function ApplicationEditor({
+  job,
+  busy,
+  onCancel,
+  onSave,
+}: {
+  job: JobDetailView;
+  busy: boolean;
+  onCancel: () => void;
+  onSave: (patch: ApplicationPatch) => Promise<void>;
+}) {
+  const app = job.application;
+  const [applyUrl, setApplyUrl] = useState(app?.applyUrl ?? "");
+  const [atsType, setAtsType] = useState(app?.atsType ?? "");
+  const [emailAlias, setEmailAlias] = useState(app?.emailAlias ?? "");
+  const [salaryAsk, setSalaryAsk] = useState(app?.salaryAsk ?? "");
+  const [cvVariant, setCvVariant] = useState(app?.cvVariant ?? "");
+  const [notes, setNotes] = useState(app?.notes ?? "");
+  const [coverLetter, setCoverLetter] = useState(app?.coverLetter ?? "");
+  const [answers, setAnswers] = useState<AnswerDraft[]>(() => buildInitialAnswerDrafts(job));
+
+  function addCustomAnswer() {
+    setAnswers((prev) => [
+      ...prev,
+      { id: `custom-${Date.now()}-${prev.length}`, key: "", label: "", value: "", originalType: "string" },
+    ]);
+  }
+
+  function updateAnswer(id: string, field: "key" | "value", val: string) {
+    setAnswers((prev) => prev.map((a) => (a.id === id ? { ...a, [field]: val } : a)));
+  }
+
+  function removeAnswer(id: string) {
+    setAnswers((prev) => prev.filter((a) => a.id !== id));
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    const answersMap: Record<string, unknown> = {};
+    for (const row of answers) {
+      const k = row.key.trim();
+      const v = row.value.trim();
+      if (!k || !v) continue;
+      if (row.originalType === "boolean" && (v === "true" || v === "false")) {
+        answersMap[k] = v === "true";
+      } else if (row.originalType === "json") {
+        try {
+          answersMap[k] = JSON.parse(v);
+        } catch {
+          answersMap[k] = row.value;
+        }
+      } else {
+        answersMap[k] = row.value;
+      }
+    }
+    await onSave({
+      applyUrl: applyUrl.trim(),
+      atsType: atsType.trim(),
+      emailAlias: emailAlias.trim(),
+      salaryAsk: salaryAsk.trim(),
+      cvVariant: cvVariant.trim(),
+      notes: notes.trim(),
+      coverLetter: coverLetter.trim(),
+      answers: answersMap,
+      replaceAnswers: true,
+    });
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-3 text-sm">
+      <div className="grid gap-2.5 sm:grid-cols-2">
+        <div className="space-y-1 sm:col-span-2">
+          <Label htmlFor={`app-url-${job.id}`} className="text-xs">
+            Direct apply URL
+          </Label>
+          <Input
+            id={`app-url-${job.id}`}
+            type="url"
+            value={applyUrl}
+            onChange={(e) => setApplyUrl(e.target.value)}
+            placeholder={job.url ?? "https://..."}
+            className="h-8 text-xs"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`app-ats-${job.id}`} className="text-xs">
+            ATS type
+          </Label>
+          <Input
+            id={`app-ats-${job.id}`}
+            value={atsType}
+            onChange={(e) => setAtsType(e.target.value)}
+            placeholder="ashby, greenhouse, lever…"
+            className="h-8 font-mono text-xs"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`app-alias-${job.id}`} className="text-xs">
+            Email alias
+          </Label>
+          <Input
+            id={`app-alias-${job.id}`}
+            value={emailAlias}
+            onChange={(e) => setEmailAlias(e.target.value)}
+            placeholder="company@example.com"
+            className="h-8 font-mono text-xs"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`app-salary-${job.id}`} className="text-xs">
+            Salary ask
+          </Label>
+          <Input
+            id={`app-salary-${job.id}`}
+            value={salaryAsk}
+            onChange={(e) => setSalaryAsk(e.target.value)}
+            placeholder="€110,000 gross/yr"
+            className="h-8 text-xs"
+          />
+        </div>
+        <div className="space-y-1">
+          <Label htmlFor={`app-cv-${job.id}`} className="text-xs">
+            CV variant
+          </Label>
+          <Input
+            id={`app-cv-${job.id}`}
+            value={cvVariant}
+            onChange={(e) => setCvVariant(e.target.value)}
+            placeholder="cv-backend-go.pdf"
+            className="h-8 font-mono text-xs"
+          />
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        <Label htmlFor={`app-notes-${job.id}`} className="text-xs">
+          Prep notes
+        </Label>
+        <Textarea
+          id={`app-notes-${job.id}`}
+          rows={2}
+          value={notes}
+          onChange={(e) => setNotes(e.target.value)}
+          placeholder="Comp context, referral, recruiter notes…"
+          className="min-h-14 text-xs"
+        />
+      </div>
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <Label className="text-xs">Prepared answers</Label>
+          <Button type="button" variant="ghost" size="sm" className="h-6 px-2 text-xs" onClick={addCustomAnswer}>
+            <Plus className="size-3" aria-hidden /> Add answer
+          </Button>
+        </div>
+        {answers.length > 0 ? (
+          <div className="space-y-2">
+            {answers.map((row) => (
+              <div key={row.id} className="space-y-1.5 rounded-md border bg-muted/20 p-2.5">
+                <div className="flex items-center gap-2">
+                  {row.label && row.label !== row.key ? (
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-medium text-foreground">{row.label}</div>
+                      <div className="truncate font-mono text-[11px] text-muted-foreground">{row.key}</div>
+                    </div>
+                  ) : (
+                    <Input
+                      value={row.key}
+                      onChange={(e) => updateAnswer(row.id, "key", e.target.value)}
+                      placeholder="Question / field key"
+                      aria-label="Answer key"
+                      className="h-7 flex-1 font-mono text-xs"
+                    />
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6 shrink-0 text-muted-foreground hover:text-destructive"
+                    onClick={() => removeAnswer(row.id)}
+                    aria-label={`Remove answer ${row.label || row.key}`}
+                  >
+                    <Trash2 className="size-3.5" aria-hidden />
+                  </Button>
+                </div>
+                <Textarea
+                  rows={2}
+                  value={row.value}
+                  onChange={(e) => updateAnswer(row.id, "value", e.target.value)}
+                  placeholder="Prepared answer…"
+                  aria-label={`Answer for ${row.label || row.key || "field"}`}
+                  className="min-h-12 bg-background text-xs"
+                />
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-muted-foreground">No answers staged yet.</p>
+        )}
+      </div>
+
+      <div className="space-y-1">
+        <Label htmlFor={`app-cl-${job.id}`} className="text-xs">
+          Cover letter
+        </Label>
+        <Textarea
+          id={`app-cl-${job.id}`}
+          rows={3}
+          value={coverLetter}
+          onChange={(e) => setCoverLetter(e.target.value)}
+          placeholder="Optional cover letter…"
+          className="min-h-16 text-xs"
+        />
+      </div>
+
+      <div className="flex items-center justify-end gap-2 pt-1">
+        <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={onCancel}>
+          <X className="size-3.5" aria-hidden /> Cancel
+        </Button>
+        <Button type="submit" size="sm" disabled={busy}>
+          <Check className="size-3.5" aria-hidden /> Save application
+        </Button>
+      </div>
+    </form>
   );
 }

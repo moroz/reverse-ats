@@ -27,7 +27,7 @@ import type { WorkbenchFilters } from "@/lib/params";
 import { Link, useRouter } from "@/lib/router";
 import { TABS, type JobDetailView, type JobListView, type SortDir, type SortKey, type Status, type TabKey } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { CompanyFlags, RemotePill, SalaryBadge, ScoreBadge, StatusBadge } from "./job-badges";
+import { CompanyFlags, QueueRankBadge, RemotePill, SalaryBadge, ScoreBadge, StatusBadge } from "./job-badges";
 import { JobDetailPanel } from "./JobDetail";
 import { useToast } from "./Toast";
 
@@ -582,7 +582,10 @@ export function Workbench({
                         }}
                         className="-mx-1 block rounded px-1 hover:underline"
                       >
-                        <span className="font-semibold text-foreground">{j.company}</span>
+                        <span className="inline-flex items-center gap-1.5">
+                          <span className="font-semibold text-foreground">{j.company}</span>
+                          <QueueRankBadge rank={j.queueRank} />
+                        </span>
                         <span className="block truncate text-foreground/90">{j.title}</span>
                       </a>
                       {j.oneLiner && <div className="mt-0.5 truncate text-xs text-muted-foreground">{j.oneLiner}</div>}

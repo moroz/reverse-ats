@@ -18,6 +18,7 @@ import (
 	"github.com/mxschmitt/playwright-go"
 
 	"github.com/moroz/reverse-ats/internal/config"
+	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/store"
 )
 
@@ -26,6 +27,10 @@ type Options struct {
 	CVPath         string
 	CVPrefix       string
 	ChromiumPath   string
+	UseCDP         bool
+	CDPURL         string
+	BrowserProfile string
+	BrowserBin     string
 	ExtraAnswers   map[int64]map[string]any
 	InstallDriver  bool
 	FetchFormOnly  bool
@@ -40,12 +45,25 @@ type Result struct {
 var (
 	cookieRejectRE = regexp.MustCompile(`(?i)^(reject all(?: cookies)?|reject optional cookies|decline all(?: non-necessary)?(?: cookies)?|only necessary cookies|necessary cookies only|continue without accepting)$`)
 	dismissRE      = regexp.MustCompile(`(?i)^dismiss$`)
-	submittedRE    = regexp.MustCompile(`(?i)application (was )?successfully submitted|thank you for applying|thanks for applying|we have received your application|application received`)
+	submittedRE    = regexp.MustCompile(`(?i)application\s+(?:was\s+|has\s+been\s+)?(?:successfully\s+)?(?:submitted|received|sent)|thank(?:s|\s+you)\s+for\s+(?:applying|your\s+application|submitting\s+your\s+application)|we(?:'ve|\s+have)\s+received\s+your\s+application|your\s+application\s+is\s+(?:in|complete|submitted)`)
+	submittedURLRE = regexp.MustCompile(`(?i)(?:/thanks(?:[/?#]|$)|/thank[-_]?you(?:[/?#]|$)|/confirmation(?:[/?#]|$)|/submitted(?:[/?#]|$)|[?&](?:submitted|thankyou)=1)`)
 	hagueRE        = regexp.MustCompile(`(?i)The Hague|Den Haag`)
 	locationsRE    = regexp.MustCompile(`(?i)^locations`)
 	requiredTagRE  = regexp.MustCompile(`(?i)\s*\*?\s*Required\b`)
 	wsCollapseRE   = regexp.MustCompile(`\s+`)
 )
+
+func isSubmittedConfirmation(currentURL, initialURL, bodyText string) bool {
+	if submittedRE.MatchString(bodyText) {
+		return true
+	}
+	cur := strings.TrimSpace(currentURL)
+	init := strings.TrimSpace(initialURL)
+	if cur != "" && cur != init && submittedURLRE.MatchString(cur) {
+		return true
+	}
+	return false
+}
 
 func detectChromium(override string) string {
 	candidates := []string{
@@ -74,11 +92,17 @@ func detectChromium(override string) string {
 }
 
 func resolveCVSource(paths config.Paths, prof config.ApplicantProfile, override string) (string, error) {
-	candidates := []string{
-		strings.TrimSpace(override),
+	candidates := []string{}
+	if ov := strings.TrimSpace(override); ov != "" {
+		candidates = append(candidates, ov)
+		if !filepath.IsAbs(ov) {
+			candidates = append(candidates, filepath.Join(paths.Home, "cv", ov))
+		}
+	}
+	candidates = append(candidates,
 		strings.TrimSpace(prof.CVPath),
 		filepath.Join(paths.Home, "cv", "cv-generic.pdf"),
-	}
+	)
 	for _, c := range candidates {
 		if c == "" {
 			continue
@@ -92,6 +116,39 @@ func resolveCVSource(paths config.Paths, prof config.ApplicantProfile, override 
 		}
 	}
 	return "", errors.New("CV PDF not found (compile cv/cv-generic.typ or pass --cv <path>)")
+}
+
+// MaterializeNamedCV copies the resolved source CV PDF to a stable per-job path under
+// <dataDir>/cv-copies/<CVFilename> and returns the absolute path and filename.
+func MaterializeNamedCV(paths config.Paths, prof config.ApplicantProfile, cvVariant, title, company, cvPrefix string) (absPath string, filename string, err error) {
+	prefix := strings.TrimSpace(cvPrefix)
+	if prefix == "" || prefix == "CV" {
+		if name := strings.TrimSpace(prof.FullName); name != "" {
+			prefix = "CV_" + name
+		}
+	}
+	filename = CVFilename(title, company, prefix)
+	src, err := resolveCVSource(paths, prof, cvVariant)
+	if err != nil {
+		return "", filename, err
+	}
+	dataDir := strings.TrimSpace(paths.DataDir)
+	if dataDir == "" {
+		dataDir = filepath.Join(paths.Home, "data")
+	}
+	outDir := filepath.Join(dataDir, "cv-copies")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return "", filename, fmt.Errorf("create cv-copies dir: %w", err)
+	}
+	dst := filepath.Join(outDir, filename)
+	if err := copyFile(src, dst); err != nil {
+		return "", filename, fmt.Errorf("copy named CV: %w", err)
+	}
+	abs, err := filepath.Abs(dst)
+	if err != nil {
+		return dst, filename, nil
+	}
+	return abs, filename, nil
 }
 
 func copyFile(src, dst string) error {
@@ -207,6 +264,10 @@ func LoadTargets(ctx context.Context, st *store.Store, prof config.ApplicantProf
 			}
 		}
 
+		scrapedSource := ""
+		if len(detail.Sightings) > 0 {
+			scrapedSource = detail.Sightings[0].Source
+		}
 		targets = append(targets, JobTarget{
 			ID:             detail.ID,
 			Company:        detail.Company,
@@ -214,6 +275,7 @@ func LoadTargets(ctx context.Context, st *store.Store, prof config.ApplicantProf
 			Score:          detail.Score,
 			URL:            applyURL,
 			ATS:            ats,
+			ScrapedSource:  scrapedSource,
 			EmailAlias:     email,
 			SalaryAsk:      salaryAsk,
 			CVFilename:     CVFilename(detail.Title, detail.Company, cvPrefix),
@@ -309,24 +371,60 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 	}
 	defer pw.Stop()
 
-	launchOpts := playwright.BrowserTypeLaunchOptions{
-		Headless: playwright.Bool(false),
-		Args:     []string{"--start-maximized"},
-	}
-	if exe := detectChromium(opts.ChromiumPath); exe != "" {
-		launchOpts.ExecutablePath = playwright.String(exe)
-	}
+	var browser playwright.Browser
+	var bctx playwright.BrowserContext
+	if opts.UseCDP {
+		cdpCfg := ResolveCDPConfig(opts.CDPURL, opts.BrowserProfile, opts.BrowserBin)
+		if cdpCfg.BrowserBin == "" && strings.TrimSpace(opts.ChromiumPath) != "" {
+			cdpCfg.BrowserBin = strings.TrimSpace(opts.ChromiumPath)
+		}
+		cdpCfg.Out = out
+		info, err := EnsureCDPBrowser(ctx, cdpCfg)
+		if err != nil {
+			return nil, err
+		}
+		if info.Launched {
+			fmt.Fprintf(out, "Connected to launched CDP browser at %s (%s)\n", cdpCfg.CDPURL, info.Browser)
+		} else {
+			fmt.Fprintf(out, "Connecting to existing CDP browser at %s (%s)\n", cdpCfg.CDPURL, info.Browser)
+		}
+		browser, err = pw.Chromium.ConnectOverCDP(cdpCfg.CDPURL, playwright.BrowserTypeConnectOverCDPOptions{
+			Timeout:    playwright.Float(15000),
+			IsLocal:    playwright.Bool(true),
+			NoDefaults: playwright.Bool(true),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("connect over CDP (%s): %w", cdpCfg.CDPURL, err)
+		}
+		// Never call browser.Close() in CDP mode so the user's Brave window stays open.
+		if ctxs := browser.Contexts(); len(ctxs) > 0 {
+			bctx = ctxs[0]
+		} else {
+			bctx, err = browser.NewContext(playwright.BrowserNewContextOptions{NoViewport: playwright.Bool(true)})
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		launchOpts := playwright.BrowserTypeLaunchOptions{
+			Headless: playwright.Bool(false),
+			Args:     []string{"--start-maximized"},
+		}
+		if exe := detectChromium(opts.ChromiumPath); exe != "" {
+			launchOpts.ExecutablePath = playwright.String(exe)
+		}
 
-	fmt.Fprintf(out, "Launching visible Chromium for %d application(s)...\n", len(targets))
-	browser, err := pw.Chromium.Launch(launchOpts)
-	if err != nil {
-		return nil, fmt.Errorf("launch chromium: %w", err)
-	}
-	defer browser.Close()
+		fmt.Fprintf(out, "Launching visible Chromium for %d application(s)...\n", len(targets))
+		browser, err = pw.Chromium.Launch(launchOpts)
+		if err != nil {
+			return nil, fmt.Errorf("launch chromium: %w", err)
+		}
+		defer browser.Close()
 
-	bctx, err := browser.NewContext(playwright.BrowserNewContextOptions{NoViewport: playwright.Bool(true)})
-	if err != nil {
-		return nil, err
+		bctx, err = browser.NewContext(playwright.BrowserNewContextOptions{NoViewport: playwright.Bool(true)})
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	type stagedTab struct {
@@ -338,7 +436,7 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 
 	for i, target := range targets {
 		var page playwright.Page
-		if i == 0 {
+		if i == 0 && !opts.UseCDP {
 			existing := bctx.Pages()
 			if len(existing) > 0 {
 				page = existing[0]
@@ -360,26 +458,7 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 		fmt.Fprintf(out, "\n[%d/%d] Staging #%d [%s] %s — %s (%s)\n", i+1, len(targets), target.ID, scoreStr, target.Company, target.Title, target.ATS)
 		fmt.Fprintf(out, "  Email: %s\n  CV:    %s\n", target.EmailAlias, target.CVFilename)
 
-		var report []string
-		var fillErr error
-		switch target.ATS {
-		case "ashby":
-			report, fillErr = fillAshby(page, prof, target)
-		case "greenhouse":
-			report, fillErr = fillGreenhouse(page, prof, target)
-		case "recruitee":
-			report, fillErr = fillRecruitee(page, prof, target)
-		case "lever":
-			report, fillErr = fillLever(page, prof, target)
-		case "teamtailor":
-			report, fillErr = fillTeamtailor(page, prof, target)
-		default:
-			if err := openApplication(page, target.URL, &report); err != nil {
-				fillErr = err
-			} else {
-				report = append(report, fmt.Sprintf("MANUAL opened %s (unsupported ATS %q — fill manually)", target.URL, target.ATS))
-			}
-		}
+		report, fillErr := stageTargetOnPage(page, prof, target)
 		for _, line := range report {
 			fmt.Fprintf(out, "  %s\n", line)
 		}
@@ -393,8 +472,13 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 	}
 
 	fmt.Fprintln(out, "\n=== STAGING FINISHED ===")
-	fmt.Fprintln(out, "Review each tab in Chromium, solve any CAPTCHA/consent, and click Submit.")
-	fmt.Fprintln(out, "Watching tabs for submission confirmation... Close Chromium when done.")
+	if opts.UseCDP {
+		fmt.Fprintln(out, "Review each tab in Brave, solve any CAPTCHA/consent, and click Submit.")
+		fmt.Fprintln(out, "Watching staged tabs for submission confirmation... Close the staged tabs or press Ctrl+C when done.")
+	} else {
+		fmt.Fprintln(out, "Review each tab in Chromium, solve any CAPTCHA/consent, and click Submit.")
+		fmt.Fprintln(out, "Watching tabs for submission confirmation... Close Chromium when done.")
+	}
 
 	disconnected := make(chan struct{}, 1)
 	browser.OnDisconnected(func(playwright.Browser) {
@@ -425,11 +509,16 @@ func Stage(ctx context.Context, st *store.Store, paths config.Paths, prof config
 				if submitted[tab.target.ID] {
 					continue
 				}
-				v, err := tab.page.Evaluate(`() => (document.body && document.body.innerText || "").slice(0, 1500)`)
+				v, err := tab.page.Evaluate(`() => (document.body && document.body.innerText || "").slice(0, 6000)`)
 				if err == nil {
-					if s, ok := v.(string); ok && submittedRE.MatchString(s) {
+					if s, ok := v.(string); ok && isSubmittedConfirmation(tab.page.URL(), tab.target.URL, s) {
 						submitted[tab.target.ID] = true
 						res.Submitted = append(res.Submitted, tab.target.ID)
+						if st != nil {
+							if job, jErr := st.GetJob(tab.target.ID); jErr == nil && job != nil && !model.IsAppliedStatus(job.Status) {
+								_ = st.SetStatus(tab.target.ID, model.StatusApplied, "apply", "auto-confirmed in browser")
+							}
+						}
 						fmt.Fprintf(out, "[CONFIRMED_SUBMIT] #%d %s — %s\n", tab.target.ID, tab.target.Company, tab.target.Title)
 					}
 				}
@@ -451,17 +540,29 @@ func sameOrigin(a, b string) bool {
 	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
-func openApplication(page playwright.Page, targetURL string, report *[]string) error {
-	if _, err := page.Goto(targetURL, playwright.PageGotoOptions{
-		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-		Timeout:   playwright.Float(30000),
-	}); err != nil {
-		return err
+func stageTargetOnPage(page playwright.Page, prof config.ApplicantProfile, target JobTarget) ([]string, error) {
+	switch target.ATS {
+	case "ashby":
+		return fillAshby(page, prof, target)
+	case "greenhouse":
+		return fillGreenhouse(page, prof, target)
+	case "recruitee":
+		return fillRecruitee(page, prof, target)
+	case "lever":
+		return fillLever(page, prof, target)
+	case "teamtailor":
+		return fillTeamtailor(page, prof, target)
+	default:
+		var report []string
+		if err := openManualApplication(page, target.URL, &report); err != nil {
+			return report, err
+		}
+		report = append(report, fmt.Sprintf("MANUAL opened %s (unsupported ATS %q — fill manually)", target.URL, target.ATS))
+		return report, nil
 	}
-	if !sameOrigin(page.URL(), targetURL) {
-		return fmt.Errorf("application redirected to another origin: %s", page.URL())
-	}
+}
 
+func dismissCookieBanner(page playwright.Page, report *[]string) {
 	reject := page.GetByRole("button", playwright.PageGetByRoleOptions{Name: cookieRejectRE})
 	dismiss := page.Locator("button.cc-dismiss").Filter(playwright.LocatorFilterOptions{HasText: dismissRE})
 	banner := reject.Or(dismiss).First()
@@ -473,6 +574,30 @@ func openApplication(page playwright.Page, targetURL string, report *[]string) e
 			*report = append(*report, "OK cookie banner dismissed")
 		}
 	}
+}
+
+func openManualApplication(page playwright.Page, targetURL string, report *[]string) error {
+	if _, err := page.Goto(targetURL, playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		Timeout:   playwright.Float(30000),
+	}); err != nil {
+		return err
+	}
+	dismissCookieBanner(page, report)
+	return nil
+}
+
+func openApplication(page playwright.Page, targetURL string, report *[]string) error {
+	if _, err := page.Goto(targetURL, playwright.PageGotoOptions{
+		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
+		Timeout:   playwright.Float(30000),
+	}); err != nil {
+		return err
+	}
+	if !sameOrigin(page.URL(), targetURL) {
+		return fmt.Errorf("application redirected to another origin: %s", page.URL())
+	}
+	dismissCookieBanner(page, report)
 	return nil
 }
 
@@ -510,21 +635,25 @@ func fillAshby(page playwright.Page, prof config.ApplicantProfile, job JobTarget
 	time.Sleep(600 * time.Millisecond)
 
 	// 1. Upload Resume FIRST so any Ashby autofill happens before we set exact values.
-	resume := page.Locator("#_systemfield_resume")
-	if n, _ := resume.Count(); n == 0 {
-		resume = page.Locator(`input[type="file"]`).First()
+	if job.CVPath == "" {
+		report = append(report, "MANUAL attach CV (PDF not configured)")
 	} else {
-		resume = resume.First()
-	}
-	if n, _ := resume.Count(); n > 0 {
-		if err := resume.SetInputFiles(job.CVPath); err == nil {
-			report = append(report, "OK resume -> "+job.CVFilename)
-			time.Sleep(1500 * time.Millisecond)
+		resume := page.Locator("#_systemfield_resume")
+		if n, _ := resume.Count(); n == 0 {
+			resume = page.Locator(`input[type="file"]`).First()
 		} else {
-			report = append(report, "MANUAL resume ("+firstLine(err)+")")
+			resume = resume.First()
 		}
-	} else {
-		report = append(report, "MANUAL resume input not found")
+		if n, _ := resume.Count(); n > 0 {
+			if err := resume.SetInputFiles(job.CVPath); err == nil {
+				report = append(report, "OK resume -> "+job.CVFilename)
+				time.Sleep(1500 * time.Millisecond)
+			} else {
+				report = append(report, "MANUAL resume ("+firstLine(err)+")")
+			}
+		} else {
+			report = append(report, "MANUAL resume input not found")
+		}
 	}
 
 	// 2. Name & Email
@@ -724,14 +853,20 @@ func fillGreenhouse(page playwright.Page, prof config.ApplicantProfile, job JobT
 	}
 
 	// 1. Resume first
-	resume := root.Locator(`#resume, #apply-resume, input[type="file"][name*="resume"]`).First()
-	if hasCount(resume) {
-		if err := resume.SetInputFiles(job.CVPath); err == nil {
-			report = append(report, "OK resume -> "+job.CVFilename)
-			time.Sleep(1200 * time.Millisecond)
-		}
+	if job.CVPath == "" {
+		report = append(report, "MANUAL attach CV (PDF not configured)")
 	} else {
-		report = append(report, "MANUAL resume input not found")
+		resume := root.Locator(`#resume, #apply-resume, input[type="file"][name*="resume"]`).First()
+		if hasCount(resume) {
+			if err := resume.SetInputFiles(job.CVPath); err == nil {
+				report = append(report, "OK resume -> "+job.CVFilename)
+				time.Sleep(1200 * time.Millisecond)
+			} else {
+				report = append(report, "MANUAL resume ("+firstLine(err)+")")
+			}
+		} else {
+			report = append(report, "MANUAL resume input not found")
+		}
 	}
 
 	// 2. Standard fields
@@ -851,10 +986,15 @@ func fillRecruitee(page playwright.Page, prof config.ApplicantProfile, job JobTa
 	if prof.Phone != "" {
 		_ = page.Locator(`input[name="candidate.phone"]`).Fill(prof.Phone)
 	}
-	if el := page.Locator(`input[name="candidate.cv"]`); hasCount(el) {
-		_ = el.SetInputFiles(job.CVPath)
+	if job.CVPath != "" {
+		if el := page.Locator(`input[name="candidate.cv"]`); hasCount(el) {
+			_ = el.SetInputFiles(job.CVPath)
+		}
+		report = append(report, fmt.Sprintf("OK name/email/phone/cv -> %s, %s", job.EmailAlias, job.CVFilename))
+	} else {
+		report = append(report, fmt.Sprintf("OK name/email/phone -> %s", job.EmailAlias))
+		report = append(report, "MANUAL attach CV (PDF not configured)")
 	}
-	report = append(report, fmt.Sprintf("OK name/email/phone/cv -> %s, %s", job.EmailAlias, job.CVFilename))
 
 	rawGroups, err := page.Evaluate(`() => {
 		const hiddens = [...document.querySelectorAll('input[type="hidden"][name$=".openQuestionId"]')];
@@ -981,9 +1121,13 @@ func fillLever(page playwright.Page, prof config.ApplicantProfile, job JobTarget
 			}
 		}
 	}
-	if resume := form.Locator(`input[type="file"][name="resume"]`); hasCount(resume) {
+	if job.CVPath == "" {
+		report = append(report, "MANUAL attach CV (PDF not configured)")
+	} else if resume := form.Locator(`input[type="file"][name="resume"]`); hasCount(resume) {
 		if resume.SetInputFiles(job.CVPath) == nil {
 			report = append(report, "OK resume -> "+job.CVFilename)
+		} else {
+			report = append(report, "MANUAL attach CV")
 		}
 	} else {
 		report = append(report, "MANUAL attach CV")
@@ -1184,19 +1328,23 @@ func fillTeamtailor(page playwright.Page, prof config.ApplicantProfile, job JobT
 	}
 
 	// 3. CV upload via Teamtailor Dropzone file chooser
-	trigger := form.Locator(`#upload_resume_field [data-forms--inputs--upload-target="trigger"]`).First()
-	if hasCount(trigger) {
-		fc, err := page.ExpectFileChooser(func() error {
-			return trigger.Click()
-		}, playwright.PageExpectFileChooserOptions{Timeout: playwright.Float(8000)})
-		if err == nil && fc != nil && fc.SetFiles(job.CVPath) == nil {
-			report = append(report, "OK resume -> "+job.CVFilename)
-			time.Sleep(1500 * time.Millisecond)
-		} else {
-			report = append(report, "MANUAL attach CV ("+firstLine(err)+")")
-		}
+	if job.CVPath == "" {
+		report = append(report, "MANUAL attach CV (PDF not configured)")
 	} else {
-		report = append(report, "MANUAL attach CV")
+		trigger := form.Locator(`#upload_resume_field [data-forms--inputs--upload-target="trigger"]`).First()
+		if hasCount(trigger) {
+			fc, err := page.ExpectFileChooser(func() error {
+				return trigger.Click()
+			}, playwright.PageExpectFileChooserOptions{Timeout: playwright.Float(8000)})
+			if err == nil && fc != nil && fc.SetFiles(job.CVPath) == nil {
+				report = append(report, "OK resume -> "+job.CVFilename)
+				time.Sleep(1500 * time.Millisecond)
+			} else {
+				report = append(report, "MANUAL attach CV ("+firstLine(err)+")")
+			}
+		} else {
+			report = append(report, "MANUAL attach CV")
+		}
 	}
 
 	// 4. Custom textareas

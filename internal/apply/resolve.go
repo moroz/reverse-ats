@@ -16,6 +16,7 @@ type JobTarget struct {
 	Score             *int
 	URL               string
 	ATS               string
+	ScrapedSource     string
 	EmailAlias        string
 	SalaryAsk         string
 	CVPath            string
@@ -36,7 +37,7 @@ type ResolvedFieldAnswer struct {
 var (
 	nonAlnumRE          = regexp.MustCompile(`[^a-z0-9]+`)
 	nonFileSafeRE       = regexp.MustCompile(`[^a-zA-Z0-9]+`)
-	legalConsentRE      = regexp.MustCompile(`(?i)privacy policy|consent|signature|sign your|retaining your data`)
+	legalConsentRE      = regexp.MustCompile(`(?i)privacy policy|privacy notice|consent|signature|sign your|retaining your data|data retention|gdpr|terms and conditions|politically exposed|\bpep\b|sanctions|background check|i certify|i declare|i acknowledge|i agree to|equal opportunity|gender identity|race/ethnicity|veteran status|disability status`)
 	highTierCompanyRE   = regexp.MustCompile(`(?i)(polar|clickhouse|ashby|alpaca|together|elevenlabs|linear|resend|depot|netbird|clipbook|coder)`)
 	nlTierCompanyRE     = regexp.MustCompile(`(?i)(saas\.group|saasgroup|talk360|catawiki|fidamy|greenflux|flexport|nebius)`)
 	hearAboutBoardRE    = regexp.MustCompile(`(?i)website|job board|career platform`)
@@ -67,6 +68,17 @@ func CVFilename(title, company, prefix string) string {
 		return strings.Trim(s, "_")
 	}
 	return fmt.Sprintf("%s_%s_%s.pdf", clean(prefix), clean(title), clean(company))
+}
+
+// IsManualOnlyField reports whether a form field is a legal, consent, signature, PEP,
+// or voluntary demographic/EEO field that must never be auto-filled by AI or Playwright.
+func IsManualOnlyField(title string) bool {
+	return legalConsentRE.MatchString(strings.ToLower(strings.TrimSpace(title)))
+}
+
+// CalibratedAnnualSalary computes the calibrated EUR/year salary ask for a company from ApplicantProfile tiers.
+func CalibratedAnnualSalary(company string, prof config.ApplicantProfile) int {
+	return calibratedAnnualSalary(company, prof)
 }
 
 func calibratedAnnualSalary(company string, prof config.ApplicantProfile) int {
@@ -371,19 +383,69 @@ func ResolveAnswer(prof config.ApplicantProfile, job JobTarget, field FormField)
 		return &ResolvedFieldAnswer{Value: "5+", Kind: "select"}
 	}
 
-	// How did you hear about us
-	if (strings.Contains(tl, "how did you") || strings.Contains(tl, "where did you")) && strings.Contains(tl, "hear") {
+	// How did you hear about us / where did you find this role — answer truthfully based on scraped source.
+	if (strings.Contains(tl, "how did you") || strings.Contains(tl, "where did you")) &&
+		(strings.Contains(tl, "hear") || strings.Contains(tl, "find") || strings.Contains(tl, "learn")) {
+		label, direct := scrapedSourceLabel(job.ScrapedSource)
 		if len(opts) > 0 {
+			lowLabel := strings.ToLower(label)
+			if !direct && lowLabel != "" {
+				if exact := findOption(opts, func(s string) bool { return strings.Contains(s, lowLabel) }); exact != "" {
+					return &ResolvedFieldAnswer{Value: exact, Kind: "select"}
+				}
+			}
+			if direct {
+				if site := findOption(opts, func(s string) bool {
+					return strings.Contains(s, "career") || strings.Contains(s, "company website") || strings.Contains(s, "website")
+				}); site != "" {
+					return &ResolvedFieldAnswer{Value: site, Kind: "select"}
+				}
+			} else {
+				if jb := findOption(opts, func(s string) bool {
+					return strings.Contains(s, "job board") || strings.Contains(s, "career platform") || strings.Contains(s, "online job")
+				}); jb != "" {
+					return &ResolvedFieldAnswer{Value: jb, Kind: "select"}
+				}
+				if other := findOption(opts, func(s string) bool { return s == "other" || strings.HasPrefix(s, "other") }); other != "" {
+					return &ResolvedFieldAnswer{Value: other, Kind: "select"}
+				}
+			}
 			if jb := findOption(opts, func(s string) bool { return hearAboutBoardRE.MatchString(s) }); jb != "" {
 				return &ResolvedFieldAnswer{Value: jb, Kind: "select"}
 			}
-			if u := findOption(opts, func(s string) bool { return hearAboutUserRE.MatchString(s) }); u != "" {
-				return &ResolvedFieldAnswer{Value: u, Kind: "select"}
+			if other := findOption(opts, func(s string) bool { return s == "other" || strings.HasPrefix(s, "other") }); other != "" {
+				return &ResolvedFieldAnswer{Value: other, Kind: "select"}
 			}
 			return &ResolvedFieldAnswer{Value: opts[0], Kind: "select"}
 		}
-		return &ResolvedFieldAnswer{Value: "Company careers page", Kind: "text"}
+		return &ResolvedFieldAnswer{Value: label, Kind: "text"}
 	}
 
 	return nil
+}
+
+func scrapedSourceLabel(raw string) (label string, isDirectCareers bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "", "greenhouse", "ashby", "lever", "recruitee", "workable", "smartrecruiters", "teamtailor", "careers", "direct", "manual":
+		return "Company careers page", true
+	case "arbeitnow":
+		return "Arbeitnow", false
+	case "weworkremotely", "wwr":
+		return "We Work Remotely", false
+	case "remotive":
+		return "Remotive", false
+	case "jobicy":
+		return "Jobicy", false
+	case "elixirjobs":
+		return "ElixirJobs", false
+	case "linkedin":
+		return "LinkedIn", false
+	case "indeed":
+		return "Indeed", false
+	case "hn", "hackernews", "hacker news":
+		return "Hacker News", false
+	default:
+		return strings.TrimSpace(raw), false
+	}
 }

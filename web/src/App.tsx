@@ -4,6 +4,7 @@ import { Dashboard } from "@/components/Dashboard";
 import { Header } from "@/components/Header";
 import { JobDetailPanel } from "@/components/JobDetail";
 import { PipelineBoard } from "@/components/PipelineBoard";
+import { QueueView } from "@/components/QueueView";
 import { useToast } from "@/components/Toast";
 import { Workbench } from "@/components/Workbench";
 import { Button } from "@/components/ui/button";
@@ -20,6 +21,7 @@ import type {
   JobsPageResponse,
   MetaResponse,
   PipelineResponse,
+  QueueResponse,
   StatsResponse,
   TabKey,
 } from "@/lib/types";
@@ -92,6 +94,38 @@ function DashboardPage() {
     );
   }
   return <Dashboard data={data} />;
+}
+
+function QueuePage({ cvNamePrefix }: { cvNamePrefix: string }) {
+  const { searchParams, refreshTick } = useRouter();
+  const toast = useToast();
+  const includeDuplicates =
+    searchParams.get("includeDuplicates") === "1" || searchParams.get("includeDuplicates") === "true";
+  const [data, setData] = useState<QueueResponse | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .queue({ limit: 200, includeDuplicates })
+      .then((res) => !cancelled && setData(res))
+      .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
+    return () => {
+      cancelled = true;
+    };
+  }, [includeDuplicates, refreshTick, toast]);
+
+  if (!data) {
+    return (
+      <div className="space-y-3 p-5">
+        <Skeleton className="h-10 w-80" />
+        <Skeleton className="h-10 w-full" />
+        <Skeleton className="h-20 w-full rounded-lg" />
+        <Skeleton className="h-20 w-full rounded-lg" />
+        <Skeleton className="h-20 w-full rounded-lg" />
+      </div>
+    );
+  }
+  return <QueueView data={data} cvNamePrefix={cvNamePrefix} />;
 }
 
 function PipelinePage() {
@@ -194,6 +228,8 @@ function Shell() {
       <div className="min-h-0 flex-1 overflow-hidden">
         {pathname.startsWith("/dashboard") || pathname.startsWith("/inbox") ? (
           <DashboardPage />
+        ) : pathname.startsWith("/queue") ? (
+          <QueuePage cvNamePrefix={cvNamePrefix} />
         ) : pathname.startsWith("/pipeline") ? (
           <PipelinePage />
         ) : jobMatch ? (

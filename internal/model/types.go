@@ -293,13 +293,15 @@ type CompanyFlags struct {
 }
 
 type PipelineStats struct {
-	Counts            map[Status]int `json:"counts"`
-	Total             int            `json:"total"`
-	AppliedLast7Days  int            `json:"appliedLast7Days"`
-	AddedLast7Days    int            `json:"addedLast7Days"`
-	TriagedCount      int            `json:"triagedCount"`
-	AvgShortlistScore *int           `json:"avgShortlistScore"`
-	ActionableInbox   int            `json:"actionableInbox"`
+	Counts             map[Status]int `json:"counts"`
+	Total              int            `json:"total"`
+	AppliedLast7Days   int            `json:"appliedLast7Days"`
+	AddedLast7Days     int            `json:"addedLast7Days"`
+	TriagedCount       int            `json:"triagedCount"`
+	AvgShortlistScore  *int           `json:"avgShortlistScore"`
+	ActionableInbox    int            `json:"actionableInbox"`
+	QueueCount         int            `json:"queueCount"`
+	ExplicitQueueCount int            `json:"explicitQueueCount"`
 }
 
 type InboxItem struct {

@@ -135,3 +135,107 @@ func TestIsTursoFileLockedError(t *testing.T) {
 		t.Fatalf("unexpected match for non-lock error")
 	}
 }
+
+func TestQueueHelpersAndBatchApplications(t *testing.T) {
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	id1, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.ashbyhq.com/alpha/1",
+		Company: "Alpha",
+		Title:   "Backend Go Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://boards.greenhouse.io/beta/jobs/2",
+		Company: "Beta",
+		Title:   "Staff Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id3, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.ashbyhq.com/gamma/3",
+		Company: "Gamma",
+		Title:   "Principal Engineer",
+		Status:  model.StatusApplied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id4, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.ashbyhq.com/gamma/4",
+		Company: "Gamma",
+		Title:   "Senior Platform Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = id3
+
+	if _, err := st.SetQueue([]int64{id2}); err != nil {
+		t.Fatal(err)
+	}
+
+	// CountNextQueue excludes Gamma (#4) because Gamma has an applied job (#3).
+	total, explicit, err := st.CountNextQueue(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 2 || explicit != 1 {
+		t.Fatalf("CountNextQueue(false) = (%d, %d), want (2, 1)", total, explicit)
+	}
+	totalWithDups, explicitWithDups, err := st.CountNextQueue(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totalWithDups != 3 || explicitWithDups != 1 {
+		t.Fatalf("CountNextQueue(true) = (%d, %d), want (3, 1)", totalWithDups, explicitWithDups)
+	}
+
+	activeCos, err := st.GetActiveApplicationCompanies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !activeCos["gamma"] || activeCos["alpha"] || activeCos["beta"] {
+		t.Fatalf("unexpected active companies: %+v", activeCos)
+	}
+
+	stats, err := st.GetStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.QueueCount != 2 || stats.ExplicitQueueCount != 1 {
+		t.Fatalf("unexpected stats queue counts: queue=%d explicit=%d", stats.QueueCount, stats.ExplicitQueueCount)
+	}
+
+	// Batch fetch applications.
+	ats := "greenhouse"
+	ask := "€120,000"
+	if _, err := st.UpsertApplication(id2, ApplicationPatch{
+		ATSType:   &ats,
+		SalaryAsk: &ask,
+		Answers:   map[string]any{"q1": "Go & Postgres"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	apps, err := st.GetApplicationsByJobIDs([]int64{id1, id2, id4, id2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(apps) != 1 {
+		t.Fatalf("expected 1 application record, got %d", len(apps))
+	}
+	if apps[id2].ATSType == nil || *apps[id2].ATSType != "greenhouse" || apps[id2].SalaryAsk == nil || *apps[id2].SalaryAsk != "€120,000" {
+		t.Fatalf("unexpected batched application record: %+v", apps[id2])
+	}
+}

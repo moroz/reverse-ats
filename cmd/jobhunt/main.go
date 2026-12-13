@@ -26,6 +26,7 @@ import (
 	"github.com/moroz/reverse-ats/internal/ingest"
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
+	"github.com/moroz/reverse-ats/internal/prepare"
 	"github.com/moroz/reverse-ats/internal/server"
 	"github.com/moroz/reverse-ats/internal/setup"
 	"github.com/moroz/reverse-ats/internal/store"
@@ -60,8 +61,8 @@ Pipeline
   shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
 
 CRM & Web UI
-  crm [--host 127.0.0.1] [--port 4321] [--sync-interval 30s] [--log-level info] [--log-format text|json]
-                                    serve the embedded reverse-ATS web UI + JSON API (with background Turso sync)
+  crm [--host 127.0.0.1] [--port 4321] [--river-db PATH] [--sync-interval 30s] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--log-level info] [--log-format text|json]
+                                    serve the embedded reverse-ATS web UI + JSON API (with background Turso sync, River worker & 1-click Brave CDP apply)
   serve [--host ...] [--port ...]   alias for crm
   sync [--pull] [--push] [--stats] [--json]
                                     sync local Turso replica with remote Turso Cloud
@@ -69,8 +70,8 @@ CRM & Web UI
                                     show the next job(s) to apply to (queue_rank first, then shortlisted by score, skipping active duplicate companies)
   queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
                                     inspect or manage the explicit application queue in the DB
-  apply [<id | next> ...] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
-                                    launch visible Chromium via Playwright to prefill ATS forms from DB + config/applicant-profile.toml (never clicks Submit)
+  apply [<id | next> ...] [--cdp] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
+                                    launch visible Chromium (or dedicated Brave via --cdp) to prefill ATS forms from DB + config/applicant-profile.toml (never clicks Submit)
   list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
@@ -79,6 +80,7 @@ CRM & Web UI
   note <id> <text...>
   app show <id> [--json]
   app set <id> [--apply-url U] [--ats T] [--email E] [--salary S] [--cv C] [--notes N] [--cover-letter-file F] [--answers-json F|-] [--schema-json F|-] [--answer K=V]
+  app prepare <id...> [--json]      fetch live ATS form & draft grounded application answers synchronously using config/llm.toml
   app list [--json]
   stats [--json]
 
@@ -213,7 +215,7 @@ func run(args []string) error {
 	case "note":
 		cmdErr = cmdNote(st, rest)
 	case "app":
-		cmdErr = cmdApp(st, rest)
+		cmdErr = cmdApp(ctx, st, paths, rest)
 	case "stats":
 		cmdErr = cmdStats(st, rest)
 	case "inbox":
@@ -899,6 +901,10 @@ func cmdApply(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	fs := flag.NewFlagSet("apply", flag.ContinueOnError)
 	cvPath := fs.String("cv", "", "path to CV PDF (default: applicant-profile cvPath or cv/cv-generic.pdf)")
 	chromiumPath := fs.String("chromium", "", "path to Chromium/Chrome executable")
+	useCDP := fs.Bool("cdp", false, "stage tabs into a dedicated Brave/Chromium window over CDP")
+	cdpURL := fs.String("cdp-url", "", "CDP endpoint URL (default: JOBHUNT_CDP_URL or http://127.0.0.1:9222)")
+	browserProfile := fs.String("browser-profile", "", "dedicated browser profile dir for CDP launch (default: JOBHUNT_BROWSER_PROFILE or ~/.config/jobhunt/brave-profile)")
+	browserBin := fs.String("browser-bin", "", "browser binary for CDP launch (default: JOBHUNT_BROWSER_BIN or auto-detect Brave/Chromium)")
 	answersFile := fs.String("answers-json", "", "optional extra answers JSON file keyed by job ID")
 	installDriver := fs.Bool("install", false, "install Playwright Go protocol driver")
 	fetchForm := fs.Bool("fetch-form", false, "fetch & save ATS form schema into DB and print fields without opening Chromium")
@@ -961,14 +967,18 @@ func cmdApply(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	}
 
 	_, err = apply.Stage(ctx, st, paths, prof, apply.Options{
-		JobIDs:        jobIDs,
-		CVPath:        *cvPath,
-		CVPrefix:      profileCfg.EffectiveCVPrefix(),
-		ChromiumPath:  *chromiumPath,
-		ExtraAnswers:  extraAnswers,
-		InstallDriver: *installDriver,
-		FetchFormOnly: *fetchForm,
-		Out:           os.Stdout,
+		JobIDs:         jobIDs,
+		CVPath:         *cvPath,
+		CVPrefix:       profileCfg.EffectiveCVPrefix(),
+		ChromiumPath:   *chromiumPath,
+		UseCDP:         *useCDP,
+		CDPURL:         *cdpURL,
+		BrowserProfile: *browserProfile,
+		BrowserBin:     *browserBin,
+		ExtraAnswers:   extraAnswers,
+		InstallDriver:  *installDriver,
+		FetchFormOnly:  *fetchForm,
+		Out:            os.Stdout,
 	})
 	return err
 }
@@ -1174,9 +1184,9 @@ func printApplicationRecord(a *model.ApplicationRecord) {
 	}
 }
 
-func cmdApp(st *store.Store, args []string) error {
+func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: jobhunt app <show|set|list> ...")
+		return errors.New("usage: jobhunt app <show|set|prepare|list> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -1354,8 +1364,76 @@ func cmdApp(st *store.Store, args []string) error {
 		fmt.Printf("saved application record for #%d\n", id)
 		return nil
 
+	case "prepare":
+		fs := flag.NewFlagSet("app prepare", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "output JSON")
+		if err := parseFlexibleFlags(fs, rest); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: jobhunt app prepare <id | next> [...] [--json]")
+		}
+		ids := make([]int64, 0, fs.NArg())
+		for _, raw := range fs.Args() {
+			if strings.EqualFold(strings.TrimSpace(raw), "next") {
+				rows, err := st.ListNextQueue(1, false)
+				if err != nil {
+					return err
+				}
+				if len(rows) == 0 {
+					return errors.New("no eligible job in queue for 'next'")
+				}
+				ids = append(ids, rows[0].ID)
+				continue
+			}
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || id <= 0 {
+				return fmt.Errorf("invalid job id %q", raw)
+			}
+			ids = append(ids, id)
+		}
+
+		svc := &prepare.Service{Store: st, Paths: paths}
+		results := make([]*prepare.PrepareResult, 0, len(ids))
+		for i, id := range ids {
+			if !*asJSON {
+				fmt.Fprintf(os.Stderr, "[%d/%d] Preparing job #%d...\n", i+1, len(ids), id)
+			}
+			res, err := svc.PrepareJob(ctx, id)
+			if err != nil {
+				return fmt.Errorf("prepare job #%d: %w", id, err)
+			}
+			results = append(results, res)
+			if !*asJSON {
+				if res.Closed {
+					fmt.Printf("#%d %s — %s: CLOSED (%s)\n", res.JobID, res.Company, res.Title, res.ClosedReason)
+				} else {
+					fmt.Printf("#%d %s — %s (%s): %d answer(s), ask=%q, alias=%s, manual=%d\n",
+						res.JobID, res.Company, res.Title, res.ATSType, res.AnswerCount, res.SalaryAsk, res.EmailAlias, len(res.ManualFields))
+					if res.NoAIAttestation {
+						fmt.Println("  ! strict no-AI attestation detected — essay fields left blank for manual writing")
+					}
+					for _, mf := range res.ManualFields {
+						label := mf.Title
+						if label == "" {
+							label = mf.Path
+						}
+						fmt.Printf("  - manual: %s (%s)\n", label, mf.Reason)
+					}
+				}
+			}
+		}
+		if *asJSON {
+			if len(results) == 1 {
+				printJSON(results[0])
+			} else {
+				printJSON(results)
+			}
+		}
+		return nil
+
 	default:
-		return fmt.Errorf("unknown app subcommand %q (use show, set, or list)", sub)
+		return fmt.Errorf("unknown app subcommand %q (use show, set, prepare, or list)", sub)
 	}
 }
 
@@ -1643,10 +1721,15 @@ func cmdSync(ctx context.Context, st *store.Store, args []string) error {
 }
 
 func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []string) error {
+	defaultCDP := apply.ResolveCDPConfig("", "", "")
 	fs := flag.NewFlagSet("crm", flag.ContinueOnError)
 	host := fs.String("host", "127.0.0.1", "bind host")
 	port := fs.Int("port", 4321, "bind port")
+	riverDB := fs.String("river-db", paths.RiverDBPath, "path to local-only SQLite database for River background jobs")
 	syncInterval := fs.Duration("sync-interval", 30*time.Second, "background Turso sync interval (0 to disable)")
+	cdpURL := fs.String("cdp-url", defaultCDP.CDPURL, "CDP endpoint URL for 1-click Apply in Brave")
+	browserProfile := fs.String("browser-profile", defaultCDP.ProfileDir, "dedicated browser profile dir for Brave CDP auto-launch")
+	browserBin := fs.String("browser-bin", defaultCDP.BrowserBin, "browser binary for CDP auto-launch (default: auto-detect Brave/Chromium)")
 	logLevel := fs.String("log-level", os.Getenv("LOG_LEVEL"), "log level (debug|info|warn|error)")
 	logFormat := fs.String("log-format", os.Getenv("LOG_FORMAT"), "log format (text|json)")
 	if err := parseFlexibleFlags(fs, args); err != nil {
@@ -1667,6 +1750,33 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	if err != nil {
 		return fmt.Errorf("mail encryption key: %w", err)
 	}
+	riverDBPath := strings.TrimSpace(*riverDB)
+	if riverDBPath == "" {
+		riverDBPath = paths.RiverDBPath
+	}
+	prepSvc := &prepare.Service{
+		Store: st,
+		Paths: paths,
+	}
+	prepQueue, err := prepare.NewQueue(ctx, prepSvc, prepare.QueueOptions{
+		RiverDBPath: riverDBPath,
+		MaxWorkers:  2,
+		Logger:      logger,
+	})
+	if err != nil {
+		return fmt.Errorf("init river prepare queue: %w", err)
+	}
+	if err := prepQueue.Start(ctx); err != nil {
+		_ = prepQueue.Stop(context.Background())
+		return fmt.Errorf("start river prepare queue: %w", err)
+	}
+	defer func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if stopErr := prepQueue.Stop(stopCtx); stopErr != nil {
+			logger.Error("river queue shutdown error", slog.Any("err", stopErr))
+		}
+	}()
 	if st.SyncCapable() && *syncInterval > 0 {
 		waitSync := st.StartBackgroundSync(ctx, *syncInterval, logger)
 		defer waitSync()
@@ -1687,6 +1797,14 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	if err != nil {
 		return err
 	}
+	cdpCfg := apply.ResolveCDPConfig(*cdpURL, *browserProfile, *browserBin)
+	applier := apply.NewCDPApplier(st, paths, cdpCfg, prof.EffectiveCVPrefix(), logger)
+	defer func() {
+		if closeErr := applier.Close(); closeErr != nil {
+			logger.Warn("applier shutdown error", slog.Any("err", closeErr))
+		}
+	}()
+
 	actualPort := ln.Addr().(*net.TCPAddr).Port
 	srv := server.New(st, server.Options{
 		Host:         *host,
@@ -1697,12 +1815,17 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		StaticFS:     distFS,
 		Logger:       logger,
 		MailCipher:   mailCipher,
+		PrepQueue:    prepQueue,
+		Applier:      applier,
 	})
 
 	logger.Info("starting jobhunt CRM",
 		slog.String("url", fmt.Sprintf("http://%s:%d", *host, actualPort)),
 		slog.String("backend", string(st.Backend)),
 		slog.Bool("turso_sync", st.SyncCapable()),
+		slog.String("river_db", riverDBPath),
+		slog.String("cdp_url", cdpCfg.CDPURL),
+		slog.String("browser_profile", cdpCfg.ProfileDir),
 		slog.String("unix_socket", sockPath),
 		slog.String("version", version),
 	)

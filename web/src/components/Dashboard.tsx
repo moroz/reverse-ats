@@ -314,7 +314,7 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
                 <CardTitle className="text-sm font-semibold">Top shortlisted — ready to apply</CardTitle>
               </div>
               <Button variant="ghost" size="sm" asChild>
-                <Link href="/?tab=shortlisted">View all</Link>
+                <Link href="/queue">Open queue</Link>
               </Button>
             </CardHeader>
             <CardContent className="p-0">

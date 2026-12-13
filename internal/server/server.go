@@ -19,12 +19,14 @@ import (
 
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
+	"github.com/moroz/reverse-ats/internal/apply"
 	"github.com/moroz/reverse-ats/internal/config"
 	"github.com/moroz/reverse-ats/internal/inbox"
 	"github.com/moroz/reverse-ats/internal/ingest"
 	"github.com/moroz/reverse-ats/internal/mailcrypto"
 	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/normalize"
+	"github.com/moroz/reverse-ats/internal/prepare"
 	"github.com/moroz/reverse-ats/internal/store"
 )
 
@@ -38,6 +40,8 @@ type Options struct {
 	TimeZone     *time.Location
 	Logger       *slog.Logger
 	MailCipher   *mailcrypto.Cipher
+	PrepQueue    *prepare.Queue
+	Applier      apply.Applier
 }
 
 type Server struct {
@@ -48,6 +52,8 @@ type Server struct {
 	loc          *time.Location
 	logger       *slog.Logger
 	mailCipher   *mailcrypto.Cipher
+	prepQueue    *prepare.Queue
+	applier      apply.Applier
 	echo         *echo.Echo
 }
 
@@ -80,6 +86,8 @@ func New(st *store.Store, opts Options) *Server {
 		loc:          loc,
 		logger:       logger,
 		mailCipher:   opts.MailCipher,
+		prepQueue:    opts.PrepQueue,
+		applier:      opts.Applier,
 		echo:         e,
 	}
 
@@ -244,10 +252,18 @@ func (s *Server) registerRoutes() {
 	api.GET("/meta", s.handleMeta)
 	api.GET("/stats", s.handleStats)
 	api.GET("/next", s.handleNextQueue)
+	api.GET("/queue", s.handleNextQueue)
+	api.PUT("/queue", s.handleSetQueue)
+	api.POST("/queue", s.handleAddQueue)
+	api.DELETE("/queue", s.handleClearQueue)
+	api.DELETE("/queue/:id", s.handleRemoveQueueItem)
 	api.GET("/jobs", s.handleListJobs)
 	api.POST("/jobs", s.handleCreateJob)
 	api.POST("/jobs/bulk-status", s.handleBulkStatus)
 	api.GET("/jobs/:id", s.handleGetJob)
+	api.POST("/jobs/:id/prepare", s.handlePrepareJob)
+	api.POST("/jobs/:id/apply", s.handleApplyJob)
+	api.POST("/jobs/:id/cv-path", s.handleJobCVPath)
 	api.PUT("/jobs/:id/application", s.handleUpsertApplication)
 	api.PATCH("/jobs/:id/application", s.handleUpsertApplication)
 	api.PATCH("/jobs/:id/status", s.handleUpdateStatus)
@@ -292,6 +308,7 @@ type JobListView struct {
 	UpdatedRel        string  `json:"updatedRel"`
 	Applied           *string `json:"applied"`
 	DaysInStage       *int    `json:"daysInStage"`
+	QueueRank         *int    `json:"queueRank"`
 	PriorApplications int     `json:"priorApplications"`
 	OtherOpenRoles    int     `json:"otherOpenRoles"`
 }
@@ -334,30 +351,60 @@ type RelatedGroupView struct {
 }
 
 type ApplicationView struct {
-	ApplyURL    *string                `json:"applyUrl"`
-	ATSType     *string                `json:"atsType"`
-	EmailAlias  *string                `json:"emailAlias"`
-	SalaryAsk   *string                `json:"salaryAsk"`
-	CVVariant   *string                `json:"cvVariant"`
-	CoverLetter *string                `json:"coverLetter"`
-	Notes       *string                `json:"notes"`
-	Answers     []model.ResolvedAnswer `json:"answers"`
-	AnswersRaw  map[string]any         `json:"answersRaw,omitempty"`
-	UpdatedAt   string                 `json:"updatedAt"`
+	ApplyURL       *string                `json:"applyUrl"`
+	ATSType        *string                `json:"atsType"`
+	EmailAlias     *string                `json:"emailAlias"`
+	SalaryAsk      *string                `json:"salaryAsk"`
+	CVVariant      *string                `json:"cvVariant"`
+	CoverLetter    *string                `json:"coverLetter"`
+	Notes          *string                `json:"notes"`
+	HasFormSchema  bool                   `json:"hasFormSchema"`
+	FormFieldCount int                    `json:"formFieldCount"`
+	FormFields     []apply.FormField      `json:"formFields,omitempty"`
+	Answers        []model.ResolvedAnswer `json:"answers"`
+	AnswersRaw     map[string]any         `json:"answersRaw,omitempty"`
+	UpdatedAt      string                 `json:"updatedAt"`
+}
+
+type QueueApplicationSummary struct {
+	ApplyURL       *string `json:"applyUrl"`
+	ATSType        *string `json:"atsType"`
+	EmailAlias     *string `json:"emailAlias"`
+	SalaryAsk      *string `json:"salaryAsk"`
+	CVVariant      *string `json:"cvVariant"`
+	HasFormSchema  bool    `json:"hasFormSchema"`
+	FormFieldCount int     `json:"formFieldCount"`
+	AnswerCount    int     `json:"answerCount"`
+	HasCoverLetter bool    `json:"hasCoverLetter"`
+	HasNotes       bool    `json:"hasNotes"`
+	UpdatedAt      string  `json:"updatedAt"`
+}
+
+type QueueItemView struct {
+	JobListView
+	Position      int                      `json:"position"`
+	Explicit      bool                     `json:"explicit"`
+	EffectiveURL  *string                  `json:"effectiveUrl"`
+	DetectedATS   *string                  `json:"detectedAts"`
+	ActiveCompany bool                     `json:"activeCompany"`
+	Ready         bool                     `json:"ready"`
+	Application   *QueueApplicationSummary `json:"application"`
+	PrepJob       *prepare.PrepJobStatus   `json:"prepJob"`
 }
 
 type JobDetailView struct {
 	JobListView
-	Description *string             `json:"description"`
-	Triage      *model.TriageResult `json:"triage"`
-	TriageModel *string             `json:"triageModel"`
-	TriagedAt   string              `json:"triagedAt"`
-	SalaryRaw   SalaryRaw           `json:"salaryRaw"`
-	Events      []EventView         `json:"events"`
-	Sightings   []SightingView      `json:"sightings"`
-	Emails      []InboxItemView     `json:"emails"`
-	Application *ApplicationView    `json:"application"`
-	Related     RelatedGroupView    `json:"related"`
+	Description *string                `json:"description"`
+	Triage      *model.TriageResult    `json:"triage"`
+	TriageModel *string                `json:"triageModel"`
+	TriagedAt   string                 `json:"triagedAt"`
+	SalaryRaw   SalaryRaw              `json:"salaryRaw"`
+	Events      []EventView            `json:"events"`
+	Sightings   []SightingView         `json:"sightings"`
+	Emails      []InboxItemView        `json:"emails"`
+	Application *ApplicationView       `json:"application"`
+	PrepJob     *prepare.PrepJobStatus `json:"prepJob"`
+	Related     RelatedGroupView       `json:"related"`
 }
 
 func (s *Server) parseTime(iso string) (time.Time, bool) {
@@ -482,6 +529,7 @@ func (s *Server) toListViews(rows []model.JobRow) ([]JobListView, error) {
 			UpdatedRel:        s.formatRelativeDay(j.UpdatedAt),
 			Applied:           applied,
 			DaysInStage:       s.daysSince(stageRef),
+			QueueRank:         j.QueueRank,
 			PriorApplications: max(0, f.Prior-selfPrior),
 			OtherOpenRoles:    max(0, f.Open-selfOpen),
 		}
@@ -549,17 +597,35 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 		if d.Application.ApplyURL != nil {
 			safeApplyURL = strPtrIfNotEmpty(normalize.SafeHTTPURL(*d.Application.ApplyURL))
 		}
+		hasFormSchema := d.Application.FormSchemaJSON != nil && strings.TrimSpace(*d.Application.FormSchemaJSON) != ""
+		var formFields []apply.FormField
+		if hasFormSchema {
+			if parsed, pErr := apply.ParseSchemaJSON(*d.Application.FormSchemaJSON); pErr == nil && parsed != nil {
+				formFields = parsed.Fields
+			}
+		}
 		appView = &ApplicationView{
-			ApplyURL:    safeApplyURL,
-			ATSType:     d.Application.ATSType,
-			EmailAlias:  d.Application.EmailAlias,
-			SalaryAsk:   d.Application.SalaryAsk,
-			CVVariant:   d.Application.CVVariant,
-			CoverLetter: d.Application.CoverLetter,
-			Notes:       d.Application.Notes,
-			Answers:     resolved,
-			AnswersRaw:  rawAns,
-			UpdatedAt:   s.formatDateTime(d.Application.UpdatedAt),
+			ApplyURL:       safeApplyURL,
+			ATSType:        d.Application.ATSType,
+			EmailAlias:     d.Application.EmailAlias,
+			SalaryAsk:      d.Application.SalaryAsk,
+			CVVariant:      d.Application.CVVariant,
+			CoverLetter:    d.Application.CoverLetter,
+			Notes:          d.Application.Notes,
+			HasFormSchema:  hasFormSchema,
+			FormFieldCount: len(formFields),
+			FormFields:     formFields,
+			Answers:        resolved,
+			AnswersRaw:     rawAns,
+			UpdatedAt:      s.formatDateTime(d.Application.UpdatedAt),
+		}
+	}
+	var prepJob *prepare.PrepJobStatus
+	if s.prepQueue != nil {
+		if pj, pErr := s.prepQueue.StatusForJob(context.Background(), d.ID); pErr == nil {
+			prepJob = pj
+		} else {
+			s.logger.Warn("failed to fetch River prep status", slog.Int64("job_id", d.ID), slog.Any("err", pErr))
 		}
 	}
 	return &JobDetailView{
@@ -573,6 +639,7 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 		Sightings:   sgViews,
 		Emails:      s.toInboxViews(jobEmails),
 		Application: appView,
+		PrepJob:     prepJob,
 		Related:     RelatedGroupView{Prior: mapRel(prior), Open: mapRel(open)},
 	}, nil
 }
@@ -580,11 +647,21 @@ func (s *Server) buildDetailView(id int64) (*JobDetailView, error) {
 // --- Handlers ---
 
 func (s *Server) handleMeta(c *echo.Context) error {
+	cdpURL := ""
+	browserProfile := ""
+	if s.applier != nil {
+		cdpURL = s.applier.CDPURL()
+		browserProfile = s.applier.BrowserProfile()
+	}
 	return c.JSON(http.StatusOK, map[string]any{
-		"cvNamePrefix": s.opts.CVNamePrefix,
-		"backend":      string(s.store.Backend),
-		"syncCapable":  s.store.SyncCapable(),
-		"version":      s.opts.Version,
+		"cvNamePrefix":   s.opts.CVNamePrefix,
+		"backend":        string(s.store.Backend),
+		"syncCapable":    s.store.SyncCapable(),
+		"prepEnabled":    s.prepQueue != nil,
+		"applyEnabled":   s.applier != nil,
+		"cdpUrl":         cdpURL,
+		"browserProfile": browserProfile,
+		"version":        s.opts.Version,
 	})
 }
 
@@ -593,16 +670,220 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 	if limit <= 0 {
 		limit = 20
 	}
+	if limit > 500 {
+		limit = 500
+	}
 	includeDups := c.QueryParam("includeDuplicates") == "1" || c.QueryParam("includeDuplicates") == "true"
 	rows, err := s.store.ListNextQueue(limit, includeDups)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	views, err := s.toListViews(rows)
+	baseViews, err := s.toListViews(rows)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"items": views, "total": len(views)})
+	ids := make([]int64, len(rows))
+	for i, r := range rows {
+		ids[i] = r.ID
+	}
+	appsByJob, err := s.store.GetApplicationsByJobIDs(ids)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	var prepByJob map[int64]*prepare.PrepJobStatus
+	if s.prepQueue != nil {
+		if m, pErr := s.prepQueue.StatusByJobIDs(c.Request().Context(), ids); pErr == nil {
+			prepByJob = m
+		} else {
+			s.logger.Warn("failed to fetch River prep statuses for queue", slog.Any("err", pErr))
+		}
+	}
+	activeCompanies, err := s.store.GetActiveApplicationCompanies()
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	totalWithoutDups, explicitWithoutDups, err := s.store.CountNextQueue(false)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	totalWithDups, explicitWithDups, err := s.store.CountNextQueue(true)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	totalCount := totalWithoutDups
+	explicitCount := explicitWithoutDups
+	if includeDups {
+		totalCount = totalWithDups
+		explicitCount = explicitWithDups
+	}
+	skippedActiveCompanies := max(0, totalWithDups-totalWithoutDups)
+
+	items := make([]QueueItemView, len(rows))
+	readyCount := 0
+	stagedCount := 0
+	for i, row := range rows {
+		base := baseViews[i]
+		effectiveURL := base.URL
+		var appSummary *QueueApplicationSummary
+		ready := false
+		var detectedATS *string
+
+		if appRec, ok := appsByJob[row.ID]; ok {
+			var safeApplyURL *string
+			if appRec.ApplyURL != nil {
+				safeApplyURL = strPtrIfNotEmpty(normalize.SafeHTTPURL(*appRec.ApplyURL))
+				if safeApplyURL != nil {
+					effectiveURL = safeApplyURL
+				}
+			}
+			hasFormSchema := appRec.FormSchemaJSON != nil && strings.TrimSpace(*appRec.FormSchemaJSON) != ""
+			formFieldCount := 0
+			if hasFormSchema {
+				if parsed, pErr := apply.ParseSchemaJSON(*appRec.FormSchemaJSON); pErr == nil && parsed != nil {
+					formFieldCount = len(parsed.Fields)
+				}
+			}
+			resolved, _ := model.ResolveApplicationAnswers(appRec.FormSchemaJSON, appRec.AnswersJSON)
+			answerCount := len(resolved)
+			hasCoverLetter := appRec.CoverLetter != nil && strings.TrimSpace(*appRec.CoverLetter) != ""
+			hasNotes := appRec.Notes != nil && strings.TrimSpace(*appRec.Notes) != ""
+
+			hasMetadata := safeApplyURL != nil ||
+				(appRec.EmailAlias != nil && strings.TrimSpace(*appRec.EmailAlias) != "") ||
+				(appRec.SalaryAsk != nil && strings.TrimSpace(*appRec.SalaryAsk) != "") ||
+				(appRec.CVVariant != nil && strings.TrimSpace(*appRec.CVVariant) != "") ||
+				hasNotes
+			ready = answerCount > 0 || hasCoverLetter || (hasMetadata && (!hasFormSchema || formFieldCount == 0))
+			if ready {
+				readyCount++
+			}
+			stagedCount++
+			appSummary = &QueueApplicationSummary{
+				ApplyURL:       safeApplyURL,
+				ATSType:        appRec.ATSType,
+				EmailAlias:     appRec.EmailAlias,
+				SalaryAsk:      appRec.SalaryAsk,
+				CVVariant:      appRec.CVVariant,
+				HasFormSchema:  hasFormSchema,
+				FormFieldCount: formFieldCount,
+				AnswerCount:    answerCount,
+				HasCoverLetter: hasCoverLetter,
+				HasNotes:       hasNotes,
+				UpdatedAt:      s.formatDateTime(appRec.UpdatedAt),
+			}
+			if appRec.ATSType != nil && strings.TrimSpace(*appRec.ATSType) != "" {
+				v := strings.ToLower(strings.TrimSpace(*appRec.ATSType))
+				detectedATS = &v
+			}
+		}
+
+		if detectedATS == nil && effectiveURL != nil {
+			if ats := apply.DetectATS(*effectiveURL); ats != "" && ats != "other" {
+				detectedATS = &ats
+			}
+		}
+
+		items[i] = QueueItemView{
+			JobListView:   base,
+			Position:      i + 1,
+			Explicit:      row.QueueRank != nil,
+			EffectiveURL:  effectiveURL,
+			DetectedATS:   detectedATS,
+			ActiveCompany: activeCompanies[row.CompanyNorm],
+			Ready:         ready,
+			Application:   appSummary,
+			PrepJob:       prepByJob[row.ID],
+		}
+	}
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"items":                  items,
+		"total":                  totalCount,
+		"explicitCount":          explicitCount,
+		"readyCount":             readyCount,
+		"stagedCount":            stagedCount,
+		"skippedActiveCompanies": skippedActiveCompanies,
+		"includeDuplicates":      includeDups,
+	})
+}
+
+func (s *Server) handleSetQueue(c *echo.Context) error {
+	var body struct {
+		IDs []int64 `json:"ids"`
+	}
+	if err := json.NewDecoder(io.LimitReader(c.Request().Body, 1<<20)).Decode(&body); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
+	}
+	if len(body.IDs) > 500 {
+		return echo.NewHTTPError(http.StatusBadRequest, "ids must contain at most 500 job ids")
+	}
+	for _, id := range body.IDs {
+		if id <= 0 {
+			return echo.NewHTTPError(http.StatusBadRequest, "ids must be positive integers")
+		}
+	}
+	if len(body.IDs) == 0 {
+		if err := s.store.RemoveFromQueue(nil); err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+		}
+		return c.JSON(http.StatusOK, map[string]any{"count": 0})
+	}
+	n, err := s.store.SetQueue(body.IDs)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return echo.NewHTTPError(http.StatusNotFound, err.Error())
+		}
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("updated explicit queue order", slog.Int("count", n))
+	return c.JSON(http.StatusOK, map[string]any{"count": n})
+}
+
+func (s *Server) handleAddQueue(c *echo.Context) error {
+	var body struct {
+		IDs []int64 `json:"ids"`
+		Top bool    `json:"top"`
+	}
+	if err := json.NewDecoder(io.LimitReader(c.Request().Body, 1<<20)).Decode(&body); err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, "Expected a JSON object")
+	}
+	if len(body.IDs) == 0 || len(body.IDs) > 500 {
+		return echo.NewHTTPError(http.StatusBadRequest, "ids must be 1–500 job ids")
+	}
+	for _, id := range body.IDs {
+		if id <= 0 {
+			return echo.NewHTTPError(http.StatusBadRequest, "ids must be positive integers")
+		}
+	}
+	n, err := s.store.AddToQueue(body.IDs, body.Top)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return echo.NewHTTPError(http.StatusNotFound, err.Error())
+		}
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("added jobs to explicit queue", slog.Int("count", n), slog.Bool("top", body.Top))
+	return c.JSON(http.StatusOK, map[string]any{"count": n})
+}
+
+func (s *Server) handleRemoveQueueItem(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	if err := s.store.RemoveFromQueue([]int64{id}); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("removed job from explicit queue", slog.Int64("job_id", id))
+	return c.JSON(http.StatusOK, map[string]any{"removed": id})
+}
+
+func (s *Server) handleClearQueue(c *echo.Context) error {
+	if err := s.store.RemoveFromQueue(nil); err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("cleared explicit queue")
+	return c.JSON(http.StatusOK, map[string]any{"cleared": true})
 }
 
 func (s *Server) handleSync(c *echo.Context) error {
@@ -631,14 +912,16 @@ func (s *Server) handleStats(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	return c.JSON(http.StatusOK, map[string]any{
-		"counts":            stats.Counts,
-		"total":             stats.Total,
-		"appliedLast7Days":  stats.AppliedLast7Days,
-		"addedLast7Days":    stats.AddedLast7Days,
-		"triagedCount":      stats.TriagedCount,
-		"avgShortlistScore": stats.AvgShortlistScore,
-		"actionableInbox":   stats.ActionableInbox,
-		"tabs":              tabs,
+		"counts":             stats.Counts,
+		"total":              stats.Total,
+		"appliedLast7Days":   stats.AppliedLast7Days,
+		"addedLast7Days":     stats.AddedLast7Days,
+		"triagedCount":       stats.TriagedCount,
+		"avgShortlistScore":  stats.AvgShortlistScore,
+		"actionableInbox":    stats.ActionableInbox,
+		"queueCount":         stats.QueueCount,
+		"explicitQueueCount": stats.ExplicitQueueCount,
+		"tabs":               tabs,
 	})
 }
 
@@ -845,6 +1128,123 @@ func (s *Server) handleGetJob(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
 	}
 	return c.JSON(http.StatusOK, detail)
+}
+
+func (s *Server) handlePrepareJob(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	if s.prepQueue == nil {
+		return echo.NewHTTPError(http.StatusServiceUnavailable, "Background preparation queue is not enabled")
+	}
+	job, err := s.store.GetJob(id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	if job == nil {
+		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+	}
+	res, err := s.prepQueue.Enqueue(c.Request().Context(), id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("enqueued application preparation",
+		slog.Int64("job_id", id),
+		slog.Int64("river_job_id", res.RiverJobID),
+		slog.String("state", res.State),
+		slog.Bool("duplicate", res.Duplicate),
+	)
+	code := http.StatusAccepted
+	if res.Duplicate {
+		code = http.StatusOK
+	}
+	return c.JSON(code, res)
+}
+
+func (s *Server) handleApplyJob(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	if s.applier == nil {
+		return echo.NewHTTPError(http.StatusServiceUnavailable, "Browser apply is not enabled")
+	}
+	detail, err := s.store.GetJobDetail(id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	if detail == nil {
+		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+	}
+
+	effectiveURL := strings.TrimSpace(detail.PrimaryURL)
+	if detail.Application != nil && detail.Application.ApplyURL != nil && strings.TrimSpace(*detail.Application.ApplyURL) != "" {
+		effectiveURL = strings.TrimSpace(*detail.Application.ApplyURL)
+	}
+	if normalize.SafeHTTPURL(effectiveURL) == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "Job has no valid http(s) apply URL")
+	}
+
+	var prof config.ApplicantProfile
+	if s.opts.Paths.ConfigDir != "" {
+		var pErr error
+		prof, pErr = config.LoadApplicantProfileOptional(s.opts.Paths)
+		if pErr != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, pErr.Error())
+		}
+	}
+
+	res, err := s.applier.ApplyJob(c.Request().Context(), apply.ApplyRequest{
+		JobID:    id,
+		Profile:  prof,
+		CVPrefix: s.opts.CVNamePrefix,
+	})
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	c.Logger().Info("staged browser application",
+		slog.Int64("job_id", id),
+		slog.String("company", res.Company),
+		slog.String("ats", res.ATS),
+		slog.Int("filled", res.FilledCount),
+		slog.Int("manual", res.ManualCount),
+	)
+	return c.JSON(http.StatusOK, res)
+}
+
+func (s *Server) handleJobCVPath(c *echo.Context) error {
+	id, ok := parseID(c.Param("id"))
+	if !ok {
+		return echo.NewHTTPError(http.StatusBadRequest, "id must be a positive integer")
+	}
+	detail, err := s.store.GetJobDetail(id)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+	}
+	if detail == nil {
+		return echo.NewHTTPError(http.StatusNotFound, fmt.Sprintf("Job #%d not found", id))
+	}
+	var prof config.ApplicantProfile
+	if s.opts.Paths.ConfigDir != "" {
+		var pErr error
+		prof, pErr = config.LoadApplicantProfileOptional(s.opts.Paths)
+		if pErr != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, pErr.Error())
+		}
+	}
+	var cvVariant string
+	if detail.Application != nil && detail.Application.CVVariant != nil {
+		cvVariant = strings.TrimSpace(*detail.Application.CVVariant)
+	}
+	absPath, filename, err := apply.MaterializeNamedCV(s.opts.Paths, prof, cvVariant, detail.Title, detail.Company, s.opts.CVNamePrefix)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusNotFound, err.Error())
+	}
+	return c.JSON(http.StatusOK, map[string]string{
+		"path":     absPath,
+		"filename": filename,
+	})
 }
 
 func (s *Server) handleUpsertApplication(c *echo.Context) error {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -12,6 +14,9 @@ import (
 	"strings"
 	"time"
 )
+
+// ErrPostingClosed indicates the ATS or employer URL confirmed the posting is no longer open.
+var ErrPostingClosed = errors.New("job posting is closed or not found")
 
 type FormField struct {
 	Path     string   `json:"path"`
@@ -29,6 +34,23 @@ type FormSchema struct {
 	URL     string      `json:"url,omitempty"`
 	Fields  []FormField `json:"fields"`
 }
+
+// FormFetchResult captures the outcome of probing a live job/ATS URL and fetching its form schema.
+type FormFetchResult struct {
+	ResolvedURL  string      `json:"resolvedUrl"`
+	ATS          string      `json:"ats"`
+	Schema       *FormSchema `json:"schema,omitempty"`
+	PageTitle    string      `json:"pageTitle,omitempty"`
+	PageSnippet  string      `json:"pageSnippet,omitempty"`
+	Closed       bool        `json:"closed"`
+	ClosedReason string      `json:"closedReason,omitempty"`
+}
+
+// Endpoints overridable in tests.
+var (
+	AshbyGraphQLURL   = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting"
+	GreenhouseAPIBase = "https://boards-api.greenhouse.io/v1/boards"
+)
 
 // DetectATS identifies the ATS platform from an application URL.
 func DetectATS(rawURL string) string {
@@ -53,6 +75,36 @@ func DetectATS(rawURL string) string {
 	}
 }
 
+type ashbyFieldPayload struct {
+	Path             string `json:"path"`
+	Title            string `json:"title"`
+	Type             string `json:"type"`
+	SelectableValues []struct {
+		Label string `json:"label"`
+		Value string `json:"value"`
+	} `json:"selectableValues"`
+}
+
+func decodeAshbyField(raw json.RawMessage) (ashbyFieldPayload, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ashbyFieldPayload{}, nil
+	}
+	// Handle both JSON object and double-encoded JSON string scalars.
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return ashbyFieldPayload{}, err
+		}
+		trimmed = []byte(s)
+	}
+	var f ashbyFieldPayload
+	if err := json.Unmarshal(trimmed, &f); err != nil {
+		return ashbyFieldPayload{}, err
+	}
+	return f, nil
+}
+
 // ParseSchemaJSON decodes either our normalized FormSchema JSON or a raw Ashby GraphQL payload.
 func ParseSchemaJSON(raw string) (*FormSchema, error) {
 	if strings.TrimSpace(raw) == "" {
@@ -67,15 +119,8 @@ func ParseSchemaJSON(raw string) (*FormSchema, error) {
 		ApplicationForm struct {
 			Sections []struct {
 				FieldEntries []struct {
-					IsRequired bool `json:"isRequired"`
-					Field      struct {
-						Path             string `json:"path"`
-						Title            string `json:"title"`
-						Type             string `json:"type"`
-						SelectableValues []struct {
-							Label string `json:"label"`
-						} `json:"selectableValues"`
-					} `json:"field"`
+					IsRequired bool            `json:"isRequired"`
+					Field      json.RawMessage `json:"field"`
 				} `json:"fieldEntries"`
 			} `json:"sections"`
 		} `json:"applicationForm"`
@@ -84,16 +129,20 @@ func ParseSchemaJSON(raw string) (*FormSchema, error) {
 		out := &FormSchema{ATS: "ashby"}
 		for _, sec := range ashby.ApplicationForm.Sections {
 			for _, fe := range sec.FieldEntries {
+				f, err := decodeAshbyField(fe.Field)
+				if err != nil || (f.Path == "" && f.Title == "") {
+					continue
+				}
 				var opts []string
-				for _, sv := range fe.Field.SelectableValues {
+				for _, sv := range f.SelectableValues {
 					if sv.Label != "" {
 						opts = append(opts, sv.Label)
 					}
 				}
 				out.Fields = append(out.Fields, FormField{
-					Path:     fe.Field.Path,
-					Title:    fe.Field.Title,
-					Type:     fe.Field.Type,
+					Path:     f.Path,
+					Title:    f.Title,
+					Type:     f.Type,
 					Required: fe.IsRequired,
 					Options:  opts,
 				})
@@ -105,25 +154,160 @@ func ParseSchemaJSON(raw string) (*FormSchema, error) {
 }
 
 var (
-	ashbyPathRE      = regexp.MustCompile(`^/([^/]+)/([0-9a-fA-F-]{10,})(?:/.*)?$`)
-	greenhousePathRE = regexp.MustCompile(`^/([^/]+)/jobs/(\d+)`)
+	ashbyPathRE       = regexp.MustCompile(`^/([^/]+)/([0-9a-fA-F-]{10,})(?:/.*)?$`)
+	greenhousePathRE  = regexp.MustCompile(`^/([^/]+)/jobs/(\d+)`)
+	titleTagRE        = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	scriptStyleTagRE  = regexp.MustCompile(`(?is)<(script|style|noscript|svg)[^>]*>.*?</(script|style|noscript|svg)>`)
+	htmlTagRE         = regexp.MustCompile(`(?s)<[^>]+>`)
+	embeddedAshbyRE   = regexp.MustCompile(`https://jobs\.ashbyhq\.com/[A-Za-z0-9._-]+/[0-9a-fA-F-]{10,}`)
+	embeddedGHBoardRE = regexp.MustCompile(`https://(?:job-boards|boards)(?:\.eu)?\.greenhouse\.io/(?:embed/job_app\?[^"'\s<>]+|[A-Za-z0-9._-]+/jobs/\d+)`)
+	closedBannerRE    = regexp.MustCompile(`(?i)(the job you are looking for is no longer open|this job (posting )?(has expired|is no longer available|is closed)|no longer accepting applications|job posting not found|posting not found|offer not found|position has been filled|sorry, we couldn't find that job)`)
 )
+
+func defaultHTTPClient(c *http.Client) *http.Client {
+	if c != nil {
+		return c
+	}
+	return &http.Client{Timeout: 15 * time.Second}
+}
 
 // FetchFormSchema fetches the public application form schema for supported ATS platforms (Ashby, Greenhouse).
 func FetchFormSchema(ctx context.Context, rawURL string) (*FormSchema, error) {
+	return FetchFormSchemaWithClient(ctx, nil, rawURL)
+}
+
+// FetchFormSchemaWithClient fetches the public application form schema using the given HTTP client.
+func FetchFormSchemaWithClient(ctx context.Context, client *http.Client, rawURL string) (*FormSchema, error) {
 	ats := DetectATS(rawURL)
 	switch ats {
 	case "ashby":
-		return FetchAshbySchema(ctx, rawURL)
+		return FetchAshbySchemaWithClient(ctx, client, rawURL)
 	case "greenhouse":
-		return FetchGreenhouseSchema(ctx, rawURL)
+		return FetchGreenhouseSchemaWithClient(ctx, client, rawURL)
 	default:
 		return nil, nil
 	}
 }
 
+// FetchForm probes the live job/application URL, resolves redirects, detects 404/closed postings,
+// extracts a cleaned page snippet, and fetches structured ATS form schemas where supported.
+func FetchForm(ctx context.Context, rawURL string, client *http.Client) (*FormFetchResult, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, errors.New("empty application URL")
+	}
+	httpClient := defaultHTTPClient(client)
+	res := &FormFetchResult{
+		ResolvedURL: trimmed,
+		ATS:         DetectATS(trimmed),
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmed, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; jobhunt/1.0)")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.Request != nil && resp.Request.URL != nil {
+		res.ResolvedURL = resp.Request.URL.String()
+	}
+
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	bodyStr := string(rawBody)
+
+	// 1. Detect confirmed HTTP 404/410 or redirect to ?error=true / /not-found.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		res.Closed = true
+		res.ClosedReason = fmt.Sprintf("HTTP %d at %s", resp.StatusCode, res.ResolvedURL)
+		return res, nil
+	}
+	if u, uErr := url.Parse(res.ResolvedURL); uErr == nil {
+		q := u.Query()
+		lp := strings.ToLower(u.Path)
+		if strings.EqualFold(q.Get("error"), "true") ||
+			strings.HasSuffix(lp, "/404") ||
+			strings.Contains(lp, "/not-found") ||
+			strings.Contains(lp, "/job-not-found") {
+			res.Closed = true
+			res.ClosedReason = fmt.Sprintf("redirected to error/not-found URL (%s)", res.ResolvedURL)
+			return res, nil
+		}
+	}
+
+	// Extract title and plain-text snippet for prompt grounding and closed/attestation checks.
+	if m := titleTagRE.FindStringSubmatch(bodyStr); m != nil {
+		res.PageTitle = strings.TrimSpace(html.UnescapeString(wsCollapseRE.ReplaceAllString(m[1], " ")))
+	}
+	stripped := scriptStyleTagRE.ReplaceAllString(bodyStr, " ")
+	stripped = htmlTagRE.ReplaceAllString(stripped, " ")
+	stripped = strings.TrimSpace(html.UnescapeString(wsCollapseRE.ReplaceAllString(stripped, " ")))
+	if len([]rune(stripped)) > 6000 {
+		stripped = string([]rune(stripped)[:6000])
+	}
+	res.PageSnippet = stripped
+
+	if m := closedBannerRE.FindString(stripped); m != "" {
+		res.Closed = true
+		res.ClosedReason = fmt.Sprintf("page indicates posting closed (%q)", m)
+		return res, nil
+	}
+
+	// Update ATS detection from resolved URL or embedded ATS links in HTML.
+	if detected := DetectATS(res.ResolvedURL); detected != "other" {
+		res.ATS = detected
+	}
+	if res.ATS == "other" {
+		if m := embeddedAshbyRE.FindString(bodyStr); m != "" {
+			res.ATS = "ashby"
+			res.ResolvedURL = m
+		} else if m := embeddedGHBoardRE.FindString(bodyStr); m != "" {
+			res.ATS = "greenhouse"
+			res.ResolvedURL = m
+		}
+	}
+
+	// 2. Fetch structured ATS schema when supported.
+	if res.ATS == "ashby" || res.ATS == "greenhouse" {
+		schema, sErr := FetchFormSchemaWithClient(ctx, httpClient, res.ResolvedURL)
+		if sErr != nil {
+			if errors.Is(sErr, ErrPostingClosed) {
+				res.Closed = true
+				res.ClosedReason = sErr.Error()
+				return res, nil
+			}
+			// Fall back to original URL if redirect stripped ATS board path.
+			if res.ResolvedURL != trimmed && DetectATS(trimmed) == res.ATS {
+				schema, sErr = FetchFormSchemaWithClient(ctx, httpClient, trimmed)
+				if errors.Is(sErr, ErrPostingClosed) {
+					res.Closed = true
+					res.ClosedReason = sErr.Error()
+					return res, nil
+				}
+			}
+			if sErr != nil {
+				return res, sErr
+			}
+		}
+		res.Schema = schema
+	}
+
+	return res, nil
+}
+
 // FetchAshbySchema queries Ashby's public non-user GraphQL API for a posting's form fields.
 func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
+	return FetchAshbySchemaWithClient(ctx, nil, rawURL)
+}
+
+// FetchAshbySchemaWithClient queries Ashby's public non-user GraphQL API using the given HTTP client.
+func FetchAshbySchemaWithClient(ctx context.Context, client *http.Client, rawURL string) (*FormSchema, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
@@ -134,6 +318,7 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 	}
 	board, jobID := m[1], m[2]
 
+	// Ashby's GraphQL schema exposes `field` as a JSON! scalar (requesting subfields is rejected).
 	payload := map[string]any{
 		"operationName": "ApiJobPosting",
 		"variables": map[string]any{
@@ -149,12 +334,7 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 						title
 						fieldEntries {
 							isRequired
-							field {
-								path
-								title
-								type
-								selectableValues { label value }
-							}
+							field
 						}
 					}
 				}
@@ -165,15 +345,14 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobPosting", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, AshbyGraphQLURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := defaultHTTPClient(client).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -182,25 +361,24 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return nil, fmt.Errorf("%w: ashby HTTP %d for %s/%s", ErrPostingClosed, resp.StatusCode, board, jobID)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("ashby graphql HTTP %d", resp.StatusCode)
 	}
 	var parsed struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
 		Data struct {
 			JobPosting *struct {
 				Title           string `json:"title"`
 				ApplicationForm struct {
 					Sections []struct {
 						FieldEntries []struct {
-							IsRequired bool `json:"isRequired"`
-							Field      struct {
-								Path             string `json:"path"`
-								Title            string `json:"title"`
-								Type             string `json:"type"`
-								SelectableValues []struct {
-									Label string `json:"label"`
-								} `json:"selectableValues"`
-							} `json:"field"`
+							IsRequired bool            `json:"isRequired"`
+							Field      json.RawMessage `json:"field"`
 						} `json:"fieldEntries"`
 					} `json:"sections"`
 				} `json:"applicationForm"`
@@ -211,7 +389,10 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 		return nil, err
 	}
 	if parsed.Data.JobPosting == nil {
-		return nil, fmt.Errorf("ashby posting not found for %s/%s", board, jobID)
+		if len(parsed.Errors) > 0 {
+			return nil, fmt.Errorf("ashby graphql error: %s", parsed.Errors[0].Message)
+		}
+		return nil, fmt.Errorf("%w: ashby posting not found for %s/%s", ErrPostingClosed, board, jobID)
 	}
 	schema := &FormSchema{
 		ATS:   "ashby",
@@ -220,16 +401,20 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 	}
 	for _, sec := range parsed.Data.JobPosting.ApplicationForm.Sections {
 		for _, fe := range sec.FieldEntries {
+			f, err := decodeAshbyField(fe.Field)
+			if err != nil || (f.Path == "" && f.Title == "") {
+				continue
+			}
 			var opts []string
-			for _, sv := range fe.Field.SelectableValues {
+			for _, sv := range f.SelectableValues {
 				if sv.Label != "" {
 					opts = append(opts, sv.Label)
 				}
 			}
 			schema.Fields = append(schema.Fields, FormField{
-				Path:     fe.Field.Path,
-				Title:    fe.Field.Title,
-				Type:     fe.Field.Type,
+				Path:     f.Path,
+				Title:    f.Title,
+				Type:     f.Type,
 				Required: fe.IsRequired,
 				Options:  opts,
 			})
@@ -240,26 +425,32 @@ func FetchAshbySchema(ctx context.Context, rawURL string) (*FormSchema, error) {
 
 // FetchGreenhouseSchema queries Greenhouse's public Job Board API for posting questions.
 func FetchGreenhouseSchema(ctx context.Context, rawURL string) (*FormSchema, error) {
+	return FetchGreenhouseSchemaWithClient(ctx, nil, rawURL)
+}
+
+// FetchGreenhouseSchemaWithClient queries Greenhouse's public Job Board API using the given HTTP client.
+func FetchGreenhouseSchemaWithClient(ctx context.Context, client *http.Client, rawURL string) (*FormSchema, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, err
 	}
-	m := greenhousePathRE.FindStringSubmatch(u.Path)
-	if m == nil {
+	board, jobID := extractGreenhouseBoardJob(u)
+	if board == "" || jobID == "" {
 		return nil, nil
 	}
-	board, jobID := m[1], m[2]
-	apiURL := fmt.Sprintf("https://boards-api.greenhouse.io/v1/boards/%s/jobs/%s?questions=true", url.PathEscape(board), url.PathEscape(jobID))
+	apiURL := fmt.Sprintf("%s/%s/jobs/%s?questions=true", strings.TrimRight(GreenhouseAPIBase, "/"), url.PathEscape(board), url.PathEscape(jobID))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 15 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := defaultHTTPClient(client).Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
+		return nil, fmt.Errorf("%w: greenhouse boards api HTTP %d for %s/%s", ErrPostingClosed, resp.StatusCode, board, jobID)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("greenhouse boards api HTTP %d", resp.StatusCode)
 	}
@@ -303,4 +494,15 @@ func FetchGreenhouseSchema(ctx context.Context, rawURL string) (*FormSchema, err
 		}
 	}
 	return schema, nil
+}
+
+func extractGreenhouseBoardJob(u *url.URL) (board, jobID string) {
+	if m := greenhousePathRE.FindStringSubmatch(u.Path); m != nil {
+		return m[1], m[2]
+	}
+	q := u.Query()
+	if forBoard, token := q.Get("for"), q.Get("token"); forBoard != "" && token != "" {
+		return forBoard, token
+	}
+	return "", ""
 }

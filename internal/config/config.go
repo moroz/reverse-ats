@@ -16,12 +16,13 @@ import (
 )
 
 type Paths struct {
-	Home      string
-	ConfigDir string
-	DataDir   string
-	RawDir    string
-	PromptDir string
-	DBPath    string
+	Home        string
+	ConfigDir   string
+	DataDir     string
+	RawDir      string
+	PromptDir   string
+	DBPath      string
+	RiverDBPath string
 }
 
 // ResolvePaths locates the jobhunt workspace directory (JOBHUNT_HOME or current working directory).
@@ -40,13 +41,20 @@ func ResolvePaths() Paths {
 		home = absHome
 	}
 	dataDir := filepath.Join(home, "data")
+	riverDBPath := strings.TrimSpace(os.Getenv("JOBHUNT_RIVER_DB"))
+	if riverDBPath == "" {
+		riverDBPath = filepath.Join(dataDir, "river.db")
+	} else if !filepath.IsAbs(riverDBPath) {
+		riverDBPath = filepath.Join(home, riverDBPath)
+	}
 	return Paths{
-		Home:      home,
-		ConfigDir: filepath.Join(home, "config"),
-		DataDir:   dataDir,
-		RawDir:    filepath.Join(dataDir, "raw"),
-		PromptDir: filepath.Join(home, "prompts"),
-		DBPath:    filepath.Join(dataDir, "jobhunt.db"),
+		Home:        home,
+		ConfigDir:   filepath.Join(home, "config"),
+		DataDir:     dataDir,
+		RawDir:      filepath.Join(dataDir, "raw"),
+		PromptDir:   filepath.Join(home, "prompts"),
+		DBPath:      filepath.Join(dataDir, "jobhunt.db"),
+		RiverDBPath: riverDBPath,
 	}
 }
 
@@ -278,6 +286,12 @@ func LoadInbox(paths Paths) (InboxConfig, error) {
 
 func LoadApplicantProfile(paths Paths) (ApplicantProfile, error) {
 	return LoadConfigFile[ApplicantProfile](paths, "applicant-profile")
+}
+
+// LoadApplicantProfileOptional returns an empty profile when applicant-profile.toml does not exist,
+// while still failing on malformed or unconverted config files.
+func LoadApplicantProfileOptional(paths Paths) (ApplicantProfile, error) {
+	return loadOptional[ApplicantProfile](paths, "applicant-profile")
 }
 
 func SecretsPath() string {
