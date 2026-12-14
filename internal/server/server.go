@@ -272,7 +272,6 @@ func (s *Server) registerRoutes() {
 	api.PATCH("/jobs/:id/status", s.handleUpdateStatus)
 	api.POST("/jobs/:id/notes", s.handleAddNote)
 	api.GET("/pipeline", s.handlePipeline)
-	api.GET("/shortlist.md", s.handleShortlistMD)
 	api.POST("/ingest", s.handleIngest)
 	api.GET("/inbox", s.handleInboxDashboard)
 	api.GET("/inbox/:id/email", s.handleGetInboxEmail)
@@ -1594,18 +1593,6 @@ func (s *Server) handlePipeline(c *echo.Context) error {
 		cols = append(cols, column{Status: string(st), Total: total, Items: views})
 	}
 	return c.JSON(http.StatusOK, map[string]any{"columns": cols, "showClosed": showClosed})
-}
-
-func (s *Server) handleShortlistMD(c *echo.Context) error {
-	md, err := s.store.RenderShortlistMarkdown()
-	if err != nil {
-		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
-	}
-	if c.QueryParams().Has("download") {
-		fname := fmt.Sprintf("shortlist-%s.md", time.Now().In(s.loc).Format("2006-01-02"))
-		c.Response().Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, fname))
-	}
-	return c.Blob(http.StatusOK, "text/markdown; charset=utf-8", []byte(md))
 }
 
 // handleIngest accepts either a JSON array of RawJob objects or NDJSON/JSONL lines,

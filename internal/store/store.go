@@ -1839,46 +1839,6 @@ func (s *Store) CreateManualJob(in CreateManualJobInput) (id int64, merged bool,
 	return id, merged, err
 }
 
-func (s *Store) RenderShortlistMarkdown() (string, error) {
-	rows, err := s.ListJobs(ListJobsFilter{
-		Status: model.StatusShortlisted,
-		Sort:   SortScore,
-		Limit:  500,
-	})
-	if err != nil {
-		return "", err
-	}
-	esc := func(v string) string { return strings.ReplaceAll(v, "|", `\|`) }
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Shortlist — %s\n\n", time.Now().UTC().Format("2006-01-02"))
-	b.WriteString("| # | Score | Company | Role | Location | Why |\n")
-	b.WriteString("|---|---|---|---|---|---|\n")
-	for _, j := range rows {
-		scoreStr := "–"
-		if j.Score != nil {
-			scoreStr = fmt.Sprintf("%d", *j.Score)
-		}
-		loc := ""
-		if j.Location != nil {
-			loc = *j.Location
-		}
-		if j.Remote != nil && *j.Remote != "" && *j.Remote != string(model.RemoteUnknown) {
-			if loc != "" {
-				loc += " "
-			}
-			loc += "(" + *j.Remote + ")"
-		}
-		oneLiner := ""
-		if tr := ParseTriageJSON(j.TriageJSON); tr != nil {
-			oneLiner = tr.OneLiner
-		}
-		fmt.Fprintf(&b, "| %d | %s | %s | [%s](%s) | %s | %s |\n",
-			j.ID, scoreStr, esc(j.Company), esc(j.Title), j.PrimaryURL, esc(loc), esc(oneLiner))
-	}
-	b.WriteString("\n")
-	return b.String(), nil
-}
-
 func nullStr(s string) any {
 	if s == "" {
 		return nil

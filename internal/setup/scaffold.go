@@ -534,7 +534,6 @@ func renderApplicantProfileTOML(opts Options) []byte {
 func renderGitignore() string {
 	return `# Local jobhunt database, sync replicas, sockets, and scraped raw dumps
 data/*
-!data/shortlist.md
 
 # Personal contact details & rendered CVs (keep sources tracked, binaries/PII local)
 config/applicant-profile.toml

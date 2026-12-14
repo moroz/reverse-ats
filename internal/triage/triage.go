@@ -459,8 +459,8 @@ func ImportResults(st *store.Store, p config.Profile, file, modelName string) (I
 	return res, nil
 }
 
-// Shortlist selects the top N scored new/shortlisted jobs, optionally marks them shortlisted, and writes data/shortlist.md.
-func Shortlist(st *store.Store, paths config.Paths, n int, mark bool) ([]model.JobRow, error) {
+// Shortlist selects the top N scored new/shortlisted jobs and optionally promotes new jobs to shortlisted in the DB.
+func Shortlist(st *store.Store, n int, mark bool) ([]model.JobRow, error) {
 	if n <= 0 {
 		n = 20
 	}
@@ -504,42 +504,6 @@ func Shortlist(st *store.Store, paths config.Paths, n int, mark bool) ([]model.J
 				jobs[i].Status = model.StatusShortlisted
 			}
 		}
-	}
-
-	esc := func(v string) string { return strings.ReplaceAll(v, "|", `\|`) }
-	var b strings.Builder
-	fmt.Fprintf(&b, "# Shortlist — %s\n\n", time.Now().UTC().Format("2006-01-02"))
-	b.WriteString("| # | Score | Company | Role | Location | Why |\n")
-	b.WriteString("|---|---|---|---|---|---|\n")
-	for _, j := range jobs {
-		scoreStr := "–"
-		if j.Score != nil {
-			scoreStr = fmt.Sprintf("%d", *j.Score)
-		}
-		loc := ""
-		if j.Location != nil {
-			loc = *j.Location
-		}
-		if j.Remote != nil && *j.Remote != "" && *j.Remote != string(model.RemoteUnknown) {
-			if loc != "" {
-				loc += " "
-			}
-			loc += "(" + *j.Remote + ")"
-		}
-		oneLiner := ""
-		if tr := store.ParseTriageJSON(j.TriageJSON); tr != nil {
-			oneLiner = tr.OneLiner
-		}
-		fmt.Fprintf(&b, "| %d | %s | %s | [%s](%s) | %s | %s |\n",
-			j.ID, scoreStr, esc(j.Company), esc(j.Title), j.PrimaryURL, esc(loc), esc(oneLiner))
-	}
-	b.WriteString("\nMark as applied: `jobhunt applied <id>`, or use the CRM: `jobhunt crm`\n")
-
-	if err := os.MkdirAll(paths.DataDir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(paths.DataDir, "shortlist.md"), []byte(b.String()), 0o644); err != nil {
-		return nil, err
 	}
 	return jobs, nil
 }

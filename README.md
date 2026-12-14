@@ -105,7 +105,7 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 - `jobhunt dedup` — re-runs fuzzy duplicate merging across the full database.
 - `jobhunt prefilter [--all]` — applies deterministic hard rules from `config/profile.toml`.
 - `jobhunt triage [--limit N]` / `triage export` / `triage import <results.json>` — scores passing postings using `agent`, `anthropic`, `openai` (including Ollama/LM Studio/OpenRouter), or `command`.
-- `jobhunt shortlist [--n N] [--no-mark]` — exports the top N scored roles to `data/shortlist.md`.
+- `jobhunt shortlist [--n N] [--no-mark]` — promotes and lists the top N scored roles in the database.
 
 ### Queue, Applications, CRM & Web UI
 - `jobhunt crm [--host 127.0.0.1] [--port 4321] [--sync-interval 30s]` (alias `jobhunt serve`) — starts the embedded React web app (Actionable Dashboard, Workbench, Kanban Pipeline, encrypted email viewer, Application Record view), runs background Turso sync, and serves `data/jobhunt.sock` (`0600`) so concurrent CLI commands share the open DB in ~12ms.

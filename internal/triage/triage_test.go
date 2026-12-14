@@ -178,9 +178,12 @@ func TestTriageCommandProviderAndAgentRoundTrip(t *testing.T) {
 		t.Fatalf("expected job 7 auto-skipped, got %s", j7.Status)
 	}
 
-	top, err := Shortlist(st, paths, 5, true)
+	top, err := Shortlist(st, 5, true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(paths.DataDir, "shortlist.md")); !os.IsNotExist(err) {
+		t.Fatalf("Shortlist must not write data/shortlist.md, got stat err=%v", err)
 	}
 	if len(top) != 1 || top[0].ID != 1 {
 		t.Fatalf("expected 1 shortlisted job, got %+v", top)

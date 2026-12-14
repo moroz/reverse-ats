@@ -60,7 +60,7 @@ Pipeline
   triage [--limit N]                LLM scoring using config/llm.toml
   triage export [--limit N] [--json]   agent mode: write a batch file for an external agent to score
   triage import <results.json>      import scored JSON array from agent mode
-  shortlist [--n N] [--no-mark] [--json]   top N by score → data/shortlist.md
+  shortlist [--n N] [--no-mark] [--json]   promote & list top N scored jobs in DB
 
 CRM & Web UI
   crm [--host 127.0.0.1] [--port 4321] [--river-db PATH] [--sync-interval 30s] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--log-level info] [--log-format text|json]
@@ -525,7 +525,7 @@ func cmdShortlist(st *store.Store, paths config.Paths, args []string) error {
 	if size <= 0 {
 		size = p.EffectiveShortlistSize()
 	}
-	rows, err := triage.Shortlist(st, paths, size, !*noMark)
+	rows, err := triage.Shortlist(st, size, !*noMark)
 	if err != nil {
 		return err
 	}
@@ -534,7 +534,6 @@ func cmdShortlist(st *store.Store, paths config.Paths, args []string) error {
 	} else {
 		printJobs(rows)
 	}
-	fmt.Fprintf(os.Stderr, "→ %s\n", filepath.Join(paths.DataDir, "shortlist.md"))
 	return nil
 }
 
@@ -585,7 +584,7 @@ func cmdRun(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "triage: %d scored, %d failed\n", tr.Done, tr.Failed)
-	rows, err := triage.Shortlist(st, paths, p.EffectiveShortlistSize(), !*noMark)
+	rows, err := triage.Shortlist(st, p.EffectiveShortlistSize(), !*noMark)
 	if err != nil {
 		return err
 	}

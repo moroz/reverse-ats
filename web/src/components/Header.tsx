@@ -4,7 +4,6 @@ import { Link } from "@/lib/router";
 import type { StatsResponse } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { AddJobButton } from "./AddJobModal";
-import { ExportMenu } from "./ExportMenu";
 import { NavLinks } from "./NavLinks";
 import { ThemeToggle } from "./ThemeToggle";
 
@@ -64,7 +63,6 @@ export function Header({ stats }: { stats: StatsResponse | null }) {
         </nav>
 
         <div className="ml-auto flex items-center gap-1.5">
-          <ExportMenu />
           <ThemeToggle />
           <AddJobButton />
         </div>

@@ -160,16 +160,7 @@ func TestServerSecurityAndAPILifecycle(t *testing.T) {
 		t.Fatalf("SPA fallback failed: code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
-	// 7. GET /api/shortlist.md returns valid markdown.
-	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4321/api/shortlist.md", nil)
-	req.Host = "127.0.0.1:4321"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "# Shortlist") {
-		t.Fatalf("shortlist.md failed: code=%d body=%q", rec.Code, rec.Body.String())
-	}
-
-	// 8. Inbox dashboard lists actionable items, decrypts stored emails on demand, & resolves them.
+	// 7. Inbox dashboard lists actionable items, decrypts stored emails on demand, & resolves them.
 	encBlob, err := cipher.SealEmail("h1", mailcrypto.StoredEmail{
 		From:     "recruiter@clickhouse.com",
 		FromName: "ClickHouse Recruiting",
