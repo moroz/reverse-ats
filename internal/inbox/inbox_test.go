@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -258,11 +259,12 @@ func TestImapScanPrivacyCanary(t *testing.T) {
 	defer closeFn()
 
 	setCleanInboxEnv(t, map[string]string{
-		"IMAP_HOST":     "127.0.0.1",
-		"IMAP_PORT":     strconv.Itoa(port),
-		"IMAP_TLS":      "false",
-		"IMAP_USER":     "me",
-		"IMAP_PASSWORD": `p"w`,
+		"IMAP_HOST":               "127.0.0.1",
+		"IMAP_PORT":               strconv.Itoa(port),
+		"IMAP_TLS":                "false",
+		"IMAP_USER":               "me",
+		"IMAP_PASSWORD":           `p"w`,
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-imap-privacy-0123456789",
 	})
 
 	st, err := store.OpenMemory()
@@ -525,8 +527,9 @@ func TestJmapScanAliasMatchingAndPrivacyCanary(t *testing.T) {
 	defer srv.Close()
 
 	setCleanInboxEnv(t, map[string]string{
-		"FASTMAIL_API_TOKEN": expectedToken,
-		"JMAP_SESSION_URL":   srv.URL + "/jmap/session",
+		"FASTMAIL_API_TOKEN":      expectedToken,
+		"JMAP_SESSION_URL":        srv.URL + "/jmap/session",
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-jmap-privacy-0123456789",
 	})
 
 	st, _ := store.OpenMemory()
@@ -636,11 +639,12 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	defer closeFn()
 
 	setCleanInboxEnv(t, map[string]string{
-		"IMAP_HOST":     "127.0.0.1",
-		"IMAP_PORT":     strconv.Itoa(port),
-		"IMAP_TLS":      "false",
-		"IMAP_USER":     "me",
-		"IMAP_PASSWORD": "pw",
+		"IMAP_HOST":               "127.0.0.1",
+		"IMAP_PORT":               strconv.Itoa(port),
+		"IMAP_TLS":                "false",
+		"IMAP_USER":               "me",
+		"IMAP_PASSWORD":           "pw",
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-imap-archive-0123456789",
 	})
 
 	st, _ := store.OpenMemory()
@@ -807,8 +811,9 @@ func TestArchiveHandledConfirmationsAndRejections(t *testing.T) {
 	defer jmapSrv.Close()
 
 	setCleanInboxEnv(t, map[string]string{
-		"FASTMAIL_API_TOKEN": "rw-token",
-		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+		"FASTMAIL_API_TOKEN":      "rw-token",
+		"JMAP_SESSION_URL":        jmapSrv.URL + "/jmap/session",
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-jmap-archive-0123456789",
 	})
 	st2, _ := store.OpenMemory()
 	defer st2.Close()
@@ -1024,9 +1029,18 @@ func TestEncryptedEmailStorageBackfillAndReclassify(t *testing.T) {
 	})
 	_ = st.SetStatus(1, model.StatusApplied, "cli", "")
 
-	// 1. Scan WITHOUT key -> stores metadata only, hasEmail=false.
-	res1, err := Scan(context.Background(), st, ScanOptions{
+	// 0. Default scan WITHOUT JOBHUNT_SECRET_KEY_BASE must fail fast (no silent NULL encryption).
+	if _, err := Scan(context.Background(), st, ScanOptions{
 		InboxConfig: config.InboxConfig{AliasDomain: "example.dev"},
+		SinceDays:   30,
+	}); !errors.Is(err, mailcrypto.ErrNoKey) {
+		t.Fatalf("expected mailcrypto.ErrNoKey when JOBHUNT_SECRET_KEY_BASE is unset, got %v", err)
+	}
+
+	// 1. Scan WITHOUT key with explicit storeEmails = false -> stores metadata only, hasEmail=false.
+	storeFalse := false
+	res1, err := Scan(context.Background(), st, ScanOptions{
+		InboxConfig: config.InboxConfig{AliasDomain: "example.dev", StoreEmails: &storeFalse},
 		SinceDays:   30,
 	})
 	if err != nil {
@@ -1303,8 +1317,9 @@ func TestRetroactiveArchiveAfterNoArchiveScan(t *testing.T) {
 	defer jmapSrv.Close()
 
 	setCleanInboxEnv(t, map[string]string{
-		"FASTMAIL_API_TOKEN": "rw-token",
-		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+		"FASTMAIL_API_TOKEN":      "rw-token",
+		"JMAP_SESSION_URL":        jmapSrv.URL + "/jmap/session",
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-jmap-archive-0123456789",
 	})
 	st, err := store.OpenMemory()
 	if err != nil {
@@ -1522,8 +1537,9 @@ func TestInboxTriageModesAgentAndLLM(t *testing.T) {
 	defer jmapSrv.Close()
 
 	setCleanInboxEnv(t, map[string]string{
-		"FASTMAIL_API_TOKEN": "rw-token",
-		"JMAP_SESSION_URL":   jmapSrv.URL + "/jmap/session",
+		"FASTMAIL_API_TOKEN":      "rw-token",
+		"JMAP_SESSION_URL":        jmapSrv.URL + "/jmap/session",
+		"JOBHUNT_SECRET_KEY_BASE": "test-secret-key-base-for-jmap-archive-0123456789",
 	})
 
 	// --- Subtest 1: triageMode = "agent" ---

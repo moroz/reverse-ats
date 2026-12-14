@@ -284,6 +284,31 @@ func RunDoctor(paths config.Paths, expectedHarnesses []Harness) DoctorReport {
 		})
 	}
 
+	if _, err := os.Stat(filepath.Join(paths.ConfigDir, "inbox.toml")); err == nil {
+		if inboxCfg, err := config.LoadInbox(paths); err == nil && (inboxCfg.StoreEmails == nil || *inboxCfg.StoreEmails) {
+			keyVal, keySrc := secrets.Lookup("JOBHUNT_SECRET_KEY_BASE")
+			if keyVal == "" {
+				keyVal, keySrc = secrets.Lookup("SECRET_KEY_BASE")
+			}
+			if strings.TrimSpace(keyVal) != "" {
+				rep.Checks = append(rep.Checks, CheckResult{
+					Category: "security",
+					Name:     "Mail encryption key",
+					Status:   StatusOK,
+					Detail:   fmt.Sprintf("JOBHUNT_SECRET_KEY_BASE configured (%s)", keySrc),
+				})
+			} else {
+				rep.Checks = append(rep.Checks, CheckResult{
+					Category: "security",
+					Name:     "Mail encryption key",
+					Status:   StatusMiss,
+					Detail:   "JOBHUNT_SECRET_KEY_BASE is not set (required by `jobhunt inbox` and `jobhunt crm`)",
+					Hint:     "Set JOBHUNT_SECRET_KEY_BASE as an age-encrypted env var in mise.toml (or run `jobhunt secrets generate-key`, or set `storeEmails = false` in config/inbox.toml)",
+				})
+			}
+		}
+	}
+
 	return rep
 }
 

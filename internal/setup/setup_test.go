@@ -190,6 +190,34 @@ func TestApplyFullWorkspaceAndStrictTOML(t *testing.T) {
 	if !sawKeyringWarn {
 		t.Fatalf("expected OS keyring warn when unavailable, got %+v", repHeadless.Checks)
 	}
+
+	// Doctor flags missing JOBHUNT_SECRET_KEY_BASE when config/inbox.toml exists, and passes once set.
+	if err := os.WriteFile(filepath.Join(paths.ConfigDir, "inbox.toml"), []byte("provider = \"auto\"\naliasDomain = \"example.dev\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("JOBHUNT_SECRET_KEY_BASE", "")
+	t.Setenv("SECRET_KEY_BASE", "")
+	repMissingKey := RunDoctor(paths, opts.Harnesses)
+	var sawKeyMissing bool
+	for _, c := range repMissingKey.Checks {
+		if c.Name == "Mail encryption key" && c.Status == StatusMiss {
+			sawKeyMissing = true
+		}
+	}
+	if !sawKeyMissing {
+		t.Fatalf("expected Mail encryption key StatusMiss when inbox.toml exists without key, got %+v", repMissingKey.Checks)
+	}
+	t.Setenv("JOBHUNT_SECRET_KEY_BASE", "doctor-test-secret-key-base-0123456789")
+	repWithKey := RunDoctor(paths, opts.Harnesses)
+	var sawKeyOK bool
+	for _, c := range repWithKey.Checks {
+		if c.Name == "Mail encryption key" && c.Status == StatusOK && strings.Contains(c.Detail, "(env)") {
+			sawKeyOK = true
+		}
+	}
+	if !sawKeyOK {
+		t.Fatalf("expected Mail encryption key StatusOK when key is set, got %+v", repWithKey.Checks)
+	}
 }
 
 func TestWizardModelFullFlow(t *testing.T) {

@@ -91,7 +91,7 @@ CRM & Web UI
 
 Inbox
   inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--reclassify] [--backfill] [--dry-run] [--llm-verify] [--json]
-                                    privacy-gated JMAP/IMAP scan (compresses & encrypts matched emails when JOBHUNT_SECRET_KEY_BASE is set)
+                                    privacy-gated JMAP/IMAP scan (compresses & encrypts matched emails; requires JOBHUNT_SECRET_KEY_BASE unless storeEmails = false)
   inbox list [--state open|handled|all] [--json]
                                     list persisted inbox items (metadata only)
   inbox export [--state open|all] [--limit N] [--json]
@@ -1847,6 +1847,17 @@ func cmdCRM(ctx context.Context, st *store.Store, paths config.Paths, args []str
 	mailCipher, err := mailcrypto.FromSecrets()
 	if err != nil {
 		return fmt.Errorf("mail encryption key: %w", err)
+	}
+	if mailCipher == nil {
+		if _, statErr := os.Stat(filepath.Join(paths.ConfigDir, "inbox.toml")); statErr == nil {
+			inboxCfg, loadErr := config.LoadInbox(paths)
+			if loadErr != nil {
+				return loadErr
+			}
+			if inboxCfg.StoreEmails == nil || *inboxCfg.StoreEmails {
+				return fmt.Errorf("mail encryption key: %w (set JOBHUNT_SECRET_KEY_BASE in mise.toml/env, or explicitly set storeEmails = false in config/inbox.toml)", mailcrypto.ErrNoKey)
+			}
+		}
 	}
 	riverDBPath := strings.TrimSpace(*riverDB)
 	if riverDBPath == "" {

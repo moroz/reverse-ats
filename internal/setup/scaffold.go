@@ -475,7 +475,7 @@ func renderInboxTOML(opts Options) []byte {
 		triageMode = "agent"
 	}
 	fmt.Fprintf(&buf, "triageMode = %s # regex | llm | agent (simple confirmations auto-handled; all other alias mail verified)\n", tomlQuote(triageMode))
-	fmt.Fprintf(&buf, "# storeEmails = true  # encrypts matched emails at rest when JOBHUNT_SECRET_KEY_BASE is set\n")
+	fmt.Fprintf(&buf, "# storeEmails = true  # default: encrypts matched emails at rest; requires JOBHUNT_SECRET_KEY_BASE (set false to opt out)\n")
 	return buf.Bytes()
 }
 

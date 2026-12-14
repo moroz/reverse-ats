@@ -36,6 +36,10 @@ archiveMailbox = "Archive"
 # Non-alias emails are NEVER sent to an LLM or exported to an agent.
 triageMode = "regex"
 
+# Matched emails are compressed and encrypted at rest using JOBHUNT_SECRET_KEY_BASE (required by default).
+# Set storeEmails = false only if you intentionally want metadata-only scans without storing email bodies.
+# storeEmails = true
+
 # Optional explicit alias local-part -> company name overrides for non-obvious slugs.
 # Keep this section last: top-level settings must stay above it.
 # [aliases]

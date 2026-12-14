@@ -252,7 +252,7 @@ func resolveCipher(opts ScanOptions) (*mailcrypto.Cipher, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c == nil && opts.StoreEmails != nil && *opts.StoreEmails {
+	if c == nil {
 		return nil, mailcrypto.ErrNoKey
 	}
 	return c, nil
@@ -1032,11 +1032,11 @@ func (v *jmapMailboxView) Archive(ctx context.Context, ids []string) ([]string, 
 
 // Scan runs the privacy-gated inbox scan over JMAP or IMAP.
 func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, error) {
-	resolved, err := resolveProvider(opts)
+	cipher, err := resolveCipher(opts)
 	if err != nil {
 		return ScanResult{}, err
 	}
-	cipher, err := resolveCipher(opts)
+	resolved, err := resolveProvider(opts)
 	if err != nil {
 		return ScanResult{}, err
 	}
