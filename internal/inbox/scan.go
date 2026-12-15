@@ -585,29 +585,14 @@ func scanMailboxView(
 			})
 		}
 
-		// Use calendar summaries only for local role matching, never for classification or export.
-		matchText := body
-		for _, part := range bodyObj.Calendars {
-			for _, line := range strings.Split(folded.ReplaceAllString(part, ""), "\n") {
-				if strings.HasPrefix(strings.ToUpper(line), "SUMMARY:") {
-					matchText += "\n" + line[8:]
-				}
-			}
-		}
-		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.from.Name, matchText)
+		// Calendar content must never widen the set of messages admitted to the inbox.
+		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.from.Name, body)
 		if n.isBackfill || n.isReclassify {
 			matchedJobs = []AppliedJob{{ID: n.itemJobID, Company: n.itemCompany, Title: n.itemTitle, CompanyNorm: normalize.NormCompany(n.itemCompany)}}
 		}
 		var invites []store.Invitation
 		if len(matchedJobs) > 0 {
-			job := matchedJobs[0]
-			ambiguous := false
-			for _, other := range jobs {
-				if other.ID != job.ID && other.CompanyNorm == job.CompanyNorm && !strings.Contains(wordsPadded(m.Subject+" "+matchText), " "+normalize.NormTitle(job.Title)+" ") {
-					ambiguous = true
-					break
-				}
-			}
+			job, ambiguous := calendarRole(matchedJobs[0], jobs, entry.hit.Kind, m.Subject, bodyObj)
 			invites = invitations(bodyObj, m, job, ambiguous)
 		}
 		saveInvites := func(tx *sql.Tx) error {

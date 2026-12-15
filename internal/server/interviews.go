@@ -52,7 +52,7 @@ func (s *Server) changeInterview(c *echo.Context) error {
 			return echo.NewHTTPError(500, "Could not save interview")
 		}
 	} else {
-		result, err := s.store.DB.Exec(`UPDATE interviews SET job_id=CASE WHEN ? THEN job_id ELSE ? END,review=0,hidden=? WHERE id=? AND cancelled=0`, body.Hidden, body.JobID, body.Hidden, id)
+		result, err := s.store.DB.Exec(`UPDATE interviews SET job_id=CASE WHEN ? THEN job_id ELSE ? END,review=0,hidden=? WHERE id=? AND cancelled=0 AND hidden=0`, body.Hidden, body.JobID, body.Hidden, id)
 		if err != nil {
 			return echo.NewHTTPError(500, "Could not update interview")
 		}

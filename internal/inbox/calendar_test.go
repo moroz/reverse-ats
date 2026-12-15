@@ -123,6 +123,10 @@ func TestCalendarIMAP(t *testing.T) {
 func TestCalendarJMAP(t *testing.T) {
 	calls := 0
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/missing" {
+			http.NotFound(w, r)
+			return
+		}
 		if r.URL.Path == "/event" {
 			calls++
 			w.Write([]byte(sampleInvite))
@@ -134,7 +138,7 @@ func TestCalendarJMAP(t *testing.T) {
 	c := NewJmapClient("test", h.URL)
 	c.downloadURL = h.URL + "/{blobId}"
 	part := map[string]any{"partId": "1", "type": "text/calendar", "blobId": "event"}
-	mail := map[string]any{"bodyStructure": map[string]any{"subParts": []any{part}}, "attachments": []any{part, map[string]any{"type": "application/pdf", "blobId": "private"}}}
+	mail := map[string]any{"bodyStructure": map[string]any{"subParts": []any{part}}, "attachments": []any{map[string]any{"type": "text/calendar", "blobId": "missing"}, part, map[string]any{"type": "application/pdf", "blobId": "private"}}}
 	out, err := c.readCalendars(context.Background(), mail, nil, 150000)
 	if err != nil || len(out) != 1 || calls != 1 || out[0] != sampleInvite {
 		t.Fatal("calendar download failed")
@@ -142,7 +146,7 @@ func TestCalendarJMAP(t *testing.T) {
 }
 
 func TestConfirmedTime(t *testing.T) {
-	for _, s := range []string{"Interview confirmed for 16 July 2026 at 14:30 CEST", "Your interview is scheduled for July 16, 2026 at 12:30 PM UTC", "Meeting booked for 2026-07-16T12:30:00Z"} {
+	for _, s := range []string{"Interview confirmed for 16 July 2026 at 14:30 CEST", "Your interview is scheduled for July 16, 2026 at 12:30 PM UTC", "Meeting booked for 2026-07-16T12:30:00Z", "Interview confirmed for 16 July 2026 at 14:30 GMT+2", "Meeting confirmed for 2026-07-16 14:30 +02:00"} {
 		when, ok := proseTime(s)
 		if !ok || store.InterviewTime(when) != "2026-07-16T12:30:00Z" {
 			t.Errorf("unrecognized: %s", s)
@@ -150,5 +154,22 @@ func TestConfirmedTime(t *testing.T) {
 	}
 	if _, ok := proseTime("Schedule your interview by 16 July 2026 at 14:30 CEST"); ok {
 		t.Fatal("deadline mistaken for invite")
+	}
+}
+
+func TestCalendarRoleScope(t *testing.T) {
+	jobs := []AppliedJob{{ID: 1, CompanyNorm: "acme", Title: "Engineer"}, {ID: 2, CompanyNorm: "acme", Title: "Senior Engineer"}}
+	if Stage1(Address{Domain: "calendly.com"}, jobs, nil) != nil {
+		t.Fatal("personal booking admitted")
+	}
+	body := EmailBody{Calendars: []string{"SUMMARY;LANGUAGE=en-US:Senior Engineer\r\n"}}
+	if job, review := calendarRole(jobs[0], jobs, "company", "Invitation", body); job.ID != 2 || review {
+		t.Fatal("failed to choose specific role")
+	}
+	if _, review := calendarRole(jobs[0], jobs, "alias", "Invitation", EmailBody{}); !review {
+		t.Fatal("ambiguous roles should require review")
+	}
+	if _, review := calendarRole(jobs[0], jobs[:1], "platform", "Invitation", EmailBody{}); !review {
+		t.Fatal("weak role match should require review")
 	}
 }

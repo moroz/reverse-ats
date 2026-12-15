@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -594,6 +595,7 @@ func (c *JmapClient) readCalendars(ctx context.Context, email, values map[string
 	}
 	seen := map[string]bool{}
 	var out []string
+	skipped := 0
 	for _, p := range parts {
 		pid, _ := p["partId"].(string)
 		blob, _ := p["blobId"].(string)
@@ -620,23 +622,38 @@ func (c *JmapClient) readCalendars(ctx context.Context, email, values map[string
 		u := strings.NewReplacer("{accountId}", url.PathEscape(c.accountID), "{blobId}", url.PathEscape(blob), "{name}", "invite.ics", "{type}", "text%2Fcalendar").Replace(c.downloadURL)
 		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 		if err != nil {
-			return nil, errors.New("invalid calendar download template")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			skipped++
+			continue
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		client := *c.client
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		resp, err := client.Do(req)
 		if err != nil {
-			return nil, errors.New("calendar attachment unavailable")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			skipped++
+			continue
 		}
 		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 		resp.Body.Close()
 		if err != nil || resp.StatusCode != http.StatusOK {
-			return nil, errors.New("could not read calendar attachment")
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			skipped++
+			continue
 		}
 		if len(data) <= limit {
 			out = append(out, string(data))
 		}
+	}
+	if skipped > 0 {
+		slog.Warn("skipped unavailable calendar attachments", "count", skipped)
 	}
 	return out, nil
 }

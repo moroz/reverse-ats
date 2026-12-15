@@ -480,6 +480,9 @@ func MergeJobs(st *store.Store, keepID, dropID int64) error {
 		if _, err := tx.Exec("UPDATE events SET job_id = ? WHERE job_id = ?", keepID, dropID); err != nil {
 			return err
 		}
+		if _, err := tx.Exec("UPDATE interviews SET job_id = ? WHERE job_id = ?", keepID, dropID); err != nil {
+			return err
+		}
 		status := keep.Status
 		if model.StatusRank(drop.Status) > model.StatusRank(keep.Status) {
 			status = drop.Status
