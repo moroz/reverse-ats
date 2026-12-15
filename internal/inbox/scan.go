@@ -592,7 +592,11 @@ func scanMailboxView(
 		}
 		var invites []store.Invitation
 		if len(matchedJobs) > 0 {
-			job, ambiguous := calendarRole(matchedJobs[0], jobs, entry.hit.Kind, m.Subject, bodyObj)
+			kind := entry.hit.Kind
+			if n.isBackfill || n.isReclassify {
+				kind = "stored"
+			}
+			job, ambiguous := calendarRole(matchedJobs[0], jobs, kind, m.Subject, bodyObj)
 			invites = invitations(bodyObj, m, job, ambiguous)
 		}
 		saveInvites := func(tx *sql.Tx) error {

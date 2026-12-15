@@ -203,5 +203,8 @@ func calendarRole(fallback AppliedJob, jobs []AppliedJob, kind, subject string, 
 	if longest == 0 {
 		return fallback, count > 1 || kind != "alias"
 	}
+	if chosen.ID != fallback.ID && (kind == "alias" || kind == "stored") {
+		return fallback, true
+	}
 	return chosen, ties != 1
 }

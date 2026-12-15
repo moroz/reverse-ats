@@ -2,7 +2,9 @@ package server
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -51,15 +53,12 @@ func (s *Server) changeInterview(c *echo.Context) error {
 		if err != nil {
 			return echo.NewHTTPError(500, "Could not save interview")
 		}
-	} else {
-		result, err := s.store.DB.Exec(`UPDATE interviews SET job_id=CASE WHEN ? THEN job_id ELSE ? END,review=0,hidden=? WHERE id=? AND cancelled=0 AND hidden=0`, body.Hidden, body.JobID, body.Hidden, id)
-		if err != nil {
-			return echo.NewHTTPError(500, "Could not update interview")
-		}
-		if n, _ := result.RowsAffected(); n == 0 {
+		s.store.NotifyWrite()
+	} else if err := s.store.ChangeInterview(id, body.JobID, body.Hidden); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
 			return echo.NewHTTPError(404, "Interview no longer available")
 		}
+		return echo.NewHTTPError(500, "Could not update interview")
 	}
-	s.store.NotifyWrite()
 	return c.NoContent(http.StatusNoContent)
 }

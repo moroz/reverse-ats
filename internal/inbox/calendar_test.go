@@ -166,6 +166,9 @@ func TestCalendarRoleScope(t *testing.T) {
 	if job, review := calendarRole(jobs[0], jobs, "company", "Invitation", body); job.ID != 2 || review {
 		t.Fatal("failed to choose specific role")
 	}
+	if job, review := calendarRole(jobs[0], jobs, "alias", "Invitation", body); !review || job.ID != 1 {
+		t.Fatal("summary overrode alias match")
+	}
 	if _, review := calendarRole(jobs[0], jobs, "alias", "Invitation", EmailBody{}); !review {
 		t.Fatal("ambiguous roles should require review")
 	}

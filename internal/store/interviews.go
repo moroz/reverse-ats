@@ -40,7 +40,8 @@ func SaveInvitation(tx *sql.Tx, v Invitation) error {
 func (s *Store) Interviews() ([]Interview, error) {
 	rows, err := s.DB.Query(`SELECT i.id,j.id,j.company,j.title,i.starts_at,i.ends_at,i.review,i.source
  FROM interviews i JOIN jobs j ON i.job_id=j.id
- WHERE i.cancelled=0 AND i.hidden=0 AND i.starts_at<>'' ORDER BY i.starts_at,i.id`)
+ WHERE i.cancelled=0 AND i.hidden=0 AND i.starts_at<>'' ORDER BY i.starts_at,i.job_id,
+ CASE i.source WHEN 'invite' THEN 0 WHEN 'manual' THEN 1 ELSE 2 END, i.review, i.ends_at DESC, i.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -50,6 +51,11 @@ func (s *Store) Interviews() ([]Interview, error) {
 		var i Interview
 		if err := rows.Scan(&i.ID, &i.JobID, &i.Company, &i.Title, &i.Start, &i.End, &i.Review, &i.Source); err != nil {
 			return nil, err
+		}
+		// A scheduler and an interviewer may issue separate UIDs for one slot.
+		// Keep both rows for revision tracking but show the best source only once.
+		if n := len(list); n > 0 && list[n-1].Start == i.Start && list[n-1].JobID == i.JobID {
+			continue
 		}
 		list = append(list, i)
 	}
@@ -102,4 +108,20 @@ func (s *Store) EnsureInterviews() error {
 	}
 	_, err := s.DB.Exec(interviewsIndex)
 	return err
+}
+
+// ChangeInterview applies a user decision to all visible copies of this role's slot.
+func (s *Store) ChangeInterview(id string, jobID int64, hide bool) error {
+	return s.WithTx(func(tx *sql.Tx) error {
+		var current int64
+		var start string
+		if err := tx.QueryRow("SELECT job_id, starts_at FROM interviews WHERE id=? AND hidden=0 AND cancelled=0", id).Scan(&current, &start); err != nil {
+			return err
+		}
+		if hide {
+			jobID = current
+		}
+		_, err := tx.Exec("UPDATE interviews SET job_id=?, review=0, hidden=? WHERE job_id=? AND starts_at=? AND hidden=0 AND cancelled=0", jobID, hide, current, start)
+		return err
+	})
 }

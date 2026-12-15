@@ -42,12 +42,21 @@ func TestInterviewAPI(t *testing.T) {
 	call("POST", "", `{"jobId":42,"start":"2026-07-12T10:00:00Z"}`, 400)
 	call("POST", "", `{"jobId":1,"start":"2026-07-12T10:00:00Z","end":"2026-07-12T09:00:00Z"}`, 400)
 	call("POST", "", `{"jobId":1,"start":"2026-07-12T10:00:00+02:00"}`, 204)
+	// Multiple providers can send confirmations with distinct UIDs for the same slot.
+	if _, err := st.DB.Exec(`INSERT INTO interviews(id,job_id,starts_at,ends_at,source,stamp)
+ VALUES ('a',1,'2026-07-12T08:00:00Z','2026-07-12T08:30:00Z','invite',''),
+ ('b',1,'2026-07-12T08:00:00Z','2026-07-12T08:30:00Z','invite','')`); err != nil {
+		t.Fatal(err)
+	}
 	var result struct {
 		Events []store.Interview
 		Roles  []store.Interview
 	}
 	if err = json.Unmarshal([]byte(call("GET", "", "", 200)), &result); err != nil || len(result.Events) != 1 || len(result.Roles) != 2 || result.Events[0].Start != "2026-07-12T08:00:00Z" {
 		t.Fatal(result, err)
+	}
+	if result.Events[0].ID != "a" {
+		t.Fatal("expected preferred calendar source")
 	}
 	path := "/" + result.Events[0].ID
 	call("PATCH", path, `{"jobId":2}`, 204)
