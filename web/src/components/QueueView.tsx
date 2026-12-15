@@ -31,7 +31,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { saveQueueHideApplied } from "@/lib/params";
 import { Link, useRouter } from "@/lib/router";
 import {
   isPrepJobActive,
@@ -76,14 +75,16 @@ function hasOpenOverlay(): boolean {
 
 export function QueueView({
   data,
+  onHideAppliedChange,
   cvNamePrefix = "CV",
   essayModel,
 }: {
   data: QueueResponse;
+  onHideAppliedChange: (mode: HideAppliedMode) => void;
   cvNamePrefix?: string;
   essayModel?: string;
 }) {
-  const { navigate, refresh } = useRouter();
+  const { refresh } = useRouter();
   const toast = useToast();
 
   const [cursor, setCursor] = useState(0);
@@ -450,11 +451,7 @@ export function QueueView({
   const hideApplied: HideAppliedMode = data.hideApplied ?? (data.includeDuplicates ? "none" : "active");
   const hiddenCompanyCount =
     data.skippedAppliedCompanies ?? (hideApplied === "active" ? data.skippedActiveCompanies : 0);
-
-  function onHideAppliedChange(mode: HideAppliedMode) {
-    saveQueueHideApplied(mode);
-    navigate(mode === "active" ? "/queue" : `/queue?hideApplied=${mode}`);
-  }
+  const totalExplicitCount = data.totalExplicitCount ?? data.explicitCount;
 
   useEffect(() => {
     function move(delta: number, where: "page" | "row" | "pane") {
@@ -564,7 +561,8 @@ export function QueueView({
               )}
               {hiddenCompanyCount > 0 && hideApplied !== "none" && (
                 <Badge variant="outline" className="num rounded-md px-1.5 text-xs text-muted-foreground">
-                  {hiddenCompanyCount} {hideApplied === "any" ? "applied" : "active"}-company hidden
+                  {hiddenCompanyCount} {hideApplied === "any" ? "applied" : "active"}{" "}
+                  {hiddenCompanyCount === 1 ? "opening" : "openings"} hidden
                 </Badge>
               )}
             </div>
@@ -623,7 +621,8 @@ export function QueueView({
             )}
             <Select value={hideApplied} onValueChange={(v) => onHideAppliedChange(v as HideAppliedMode)}>
               <SelectTrigger
-                aria-label="Applied company filter"
+                aria-label="Filter companies by application history"
+                title="Hide companies with active processes (applied, interviewing, offer), hide all previously applied companies, or show all"
                 className={cn(
                   "w-[12.5rem] bg-background text-xs",
                   hideApplied !== "none" && "border-primary/45 bg-primary/5",
@@ -640,7 +639,7 @@ export function QueueView({
                 <SelectItem value="none">Show all companies</SelectItem>
               </SelectContent>
             </Select>
-            {data.explicitCount > 0 && (
+            {totalExplicitCount > 0 && (
               <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={clearPins}>
                 <Trash2 className="size-3.5" aria-hidden />
                 Clear pins
@@ -914,15 +913,6 @@ export function QueueView({
 
                     {/* Role & Company Metadata */}
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                      {item.activeCompany && !(item.activeApplications ?? 0) && (
-                        <Badge
-                          variant="outline"
-                          className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-semibold text-amber-800 dark:text-amber-300"
-                          title="Company already has an active application (applied, interviewing, or offer)"
-                        >
-                          Active company
-                        </Badge>
-                      )}
                       <CompanyFlags
                         prior={item.priorApplications}
                         active={item.activeApplications}

@@ -225,6 +225,7 @@ export interface QueueResponse {
   items: QueueItemView[];
   total: number;
   explicitCount: number;
+  totalExplicitCount?: number;
   readyCount: number;
   stagedCount: number;
   skippedActiveCompanies: number;

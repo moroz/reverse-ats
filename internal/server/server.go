@@ -293,23 +293,23 @@ func (s *Server) registerRoutes() {
 // --- View models (matching React SPA contract) ---
 
 type JobListView struct {
-	ID                int64   `json:"id"`
-	Company           string  `json:"company"`
-	Title             string  `json:"title"`
-	Location          *string `json:"location"`
-	Remote            *string `json:"remote"`
-	Salary            string  `json:"salary"`
-	Status            string  `json:"status"`
-	Score             *int    `json:"score"`
-	Verdict           *string `json:"verdict"`
-	OneLiner          *string `json:"oneLiner"`
-	URL               *string `json:"url"`
-	Seen              string  `json:"seen"`
-	SeenRel           string  `json:"seenRel"`
-	Posted            string  `json:"posted"`
-	UpdatedRel        string  `json:"updatedRel"`
-	Applied           *string `json:"applied"`
-	DaysInStage       *int    `json:"daysInStage"`
+	ID                 int64   `json:"id"`
+	Company            string  `json:"company"`
+	Title              string  `json:"title"`
+	Location           *string `json:"location"`
+	Remote             *string `json:"remote"`
+	Salary             string  `json:"salary"`
+	Status             string  `json:"status"`
+	Score              *int    `json:"score"`
+	Verdict            *string `json:"verdict"`
+	OneLiner           *string `json:"oneLiner"`
+	URL                *string `json:"url"`
+	Seen               string  `json:"seen"`
+	SeenRel            string  `json:"seenRel"`
+	Posted             string  `json:"posted"`
+	UpdatedRel         string  `json:"updatedRel"`
+	Applied            *string `json:"applied"`
+	DaysInStage        *int    `json:"daysInStage"`
 	QueueRank          *int    `json:"queueRank"`
 	PriorApplications  int     `json:"priorApplications"`
 	ActiveApplications int     `json:"activeApplications"`
@@ -528,23 +528,23 @@ func (s *Server) toListViews(rows []model.JobRow) ([]JobListView, error) {
 			stageRef = *j.AppliedAt
 		}
 		out[i] = JobListView{
-			ID:                j.ID,
-			Company:           j.Company,
-			Title:             j.Title,
-			Location:          j.Location,
-			Remote:            j.Remote,
-			Salary:            model.FormatSalary(j.SalaryMin, j.SalaryMax, j.SalaryCurrency, j.SalaryPeriod),
-			Status:            string(j.Status),
-			Score:             j.Score,
-			Verdict:           verdict,
-			OneLiner:          oneLiner,
-			URL:               strPtrIfNotEmpty(normalize.SafeHTTPURL(j.PrimaryURL)),
-			Seen:              s.formatDate(j.FirstSeen),
-			SeenRel:           s.formatRelativeDay(j.FirstSeen),
-			Posted:            posted,
-			UpdatedRel:        s.formatRelativeDay(j.UpdatedAt),
-			Applied:           applied,
-			DaysInStage:       s.daysSince(stageRef),
+			ID:                 j.ID,
+			Company:            j.Company,
+			Title:              j.Title,
+			Location:           j.Location,
+			Remote:             j.Remote,
+			Salary:             model.FormatSalary(j.SalaryMin, j.SalaryMax, j.SalaryCurrency, j.SalaryPeriod),
+			Status:             string(j.Status),
+			Score:              j.Score,
+			Verdict:            verdict,
+			OneLiner:           oneLiner,
+			URL:                strPtrIfNotEmpty(normalize.SafeHTTPURL(j.PrimaryURL)),
+			Seen:               s.formatDate(j.FirstSeen),
+			SeenRel:            s.formatRelativeDay(j.FirstSeen),
+			Posted:             posted,
+			UpdatedRel:         s.formatRelativeDay(j.UpdatedAt),
+			Applied:            applied,
+			DaysInStage:        s.daysSince(stageRef),
 			QueueRank:          j.QueueRank,
 			PriorApplications:  max(0, f.Prior-selfPrior),
 			ActiveApplications: max(0, f.Active-selfActive),
@@ -721,7 +721,7 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 	}
 	hideApplied := store.HideAppliedActive
 	if rawHide := strings.TrimSpace(c.QueryParam("hideApplied")); rawHide != "" {
-		hideApplied = store.ParseHideAppliedMode(rawHide)
+		hideApplied, _ = store.ParseHideAppliedModeWithDefault(rawHide, store.HideAppliedActive)
 	} else if c.QueryParam("includeDuplicates") == "1" || c.QueryParam("includeDuplicates") == "true" {
 		hideApplied = store.HideAppliedNone
 	}
@@ -872,6 +872,7 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 		"items":                   items,
 		"total":                   totalCount,
 		"explicitCount":           explicitCount,
+		"totalExplicitCount":      explicitWithDups,
 		"readyCount":              readyCount,
 		"stagedCount":             stagedCount,
 		"skippedActiveCompanies":  skippedActiveCompanies,

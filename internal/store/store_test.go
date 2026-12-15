@@ -247,17 +247,17 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 	}
 	defer st.Close()
 
-	// ActiveCo: 2 active processes (applied + interviewing) + 1 shortlisted opening.
-	_, _, err = st.CreateManualJob(CreateManualJobInput{
+	// ActiveCo: 2 active processes (applied + interviewing) + 1 shortlisted opening (using a variant legal suffix).
+	active1ID, _, err := st.CreateManualJob(CreateManualJobInput{
 		URL:     "https://jobs.example.com/active/1",
-		Company: "ActiveCo",
+		Company: "ActiveCo B.V.",
 		Title:   "Senior Backend Engineer",
 		Status:  model.StatusApplied,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = st.CreateManualJob(CreateManualJobInput{
+	active2ID, _, err := st.CreateManualJob(CreateManualJobInput{
 		URL:     "https://jobs.example.com/active/2",
 		Company: "ActiveCo",
 		Title:   "Staff Platform Engineer",
@@ -268,7 +268,7 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 	}
 	activeOpenID, _, err := st.CreateManualJob(CreateManualJobInput{
 		URL:     "https://jobs.example.com/active/3",
-		Company: "ActiveCo",
+		Company: "ActiveCo Inc.",
 		Title:   "Principal Go Engineer",
 		Status:  model.StatusShortlisted,
 	})
@@ -288,7 +288,7 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 	}
 	pastOpenID, _, err := st.CreateManualJob(CreateManualJobInput{
 		URL:     "https://jobs.example.com/past/2",
-		Company: "PastCo",
+		Company: "PastCo Ltd",
 		Title:   "Staff Go Engineer",
 		Status:  model.StatusShortlisted,
 	})
@@ -307,7 +307,18 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify GetCompanyFlags distinguishes Active vs Prior.
+	// Verify ParseHideAppliedModeWithDefault handles valid and invalid inputs safely.
+	if mode, ok := ParseHideAppliedModeWithDefault("typo", HideAppliedActive); ok || mode != HideAppliedActive {
+		t.Fatalf("ParseHideAppliedModeWithDefault(typo) = (%q, %v), want (%q, false)", mode, ok, HideAppliedActive)
+	}
+	if mode, ok := ParseHideAppliedModeWithDefault("none", HideAppliedActive); !ok || mode != HideAppliedNone {
+		t.Fatalf("ParseHideAppliedModeWithDefault(none) = (%q, %v), want (%q, true)", mode, ok, HideAppliedNone)
+	}
+	if mode, ok := ParseHideAppliedModeWithDefault("any", HideAppliedActive); !ok || mode != HideAppliedAny {
+		t.Fatalf("ParseHideAppliedModeWithDefault(any) = (%q, %v), want (%q, true)", mode, ok, HideAppliedAny)
+	}
+
+	// Verify GetCompanyFlags distinguishes Active vs Prior across normalized company names.
 	flags, err := st.GetCompanyFlags([]string{"activeco", "pastco", "freshco"})
 	if err != nil {
 		t.Fatal(err)
@@ -331,14 +342,33 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 	if err != nil || activeTotal != 2 || len(activeFiltered) != 2 {
 		t.Fatalf("HideAppliedActive: got %d (total=%d), err=%v", len(activeFiltered), activeTotal, err)
 	}
+	seenActiveFiltered := map[int64]bool{}
 	for _, r := range activeFiltered {
+		seenActiveFiltered[r.ID] = true
 		if r.ID == activeOpenID {
 			t.Fatalf("HideAppliedActive should exclude ActiveCo #%d", activeOpenID)
 		}
 	}
+	if !seenActiveFiltered[pastOpenID] || !seenActiveFiltered[freshOpenID] {
+		t.Fatalf("HideAppliedActive should keep PastCo #%d and FreshCo #%d, got %+v", pastOpenID, freshOpenID, seenActiveFiltered)
+	}
+
 	anyFiltered, anyTotal, err := st.ListJobsPage(ListJobsFilter{Tab: model.TabShortlisted, HideApplied: HideAppliedAny})
 	if err != nil || anyTotal != 1 || len(anyFiltered) != 1 || anyFiltered[0].ID != freshOpenID {
 		t.Fatalf("HideAppliedAny: got %+v (total=%d), want only FreshCo #%d, err=%v", anyFiltered, anyTotal, freshOpenID, err)
+	}
+
+	// TabAll with HideAppliedActive keeps ActiveCo's applied/interviewing jobs visible while hiding its shortlisted opening.
+	allTabFiltered, allTabTotal, err := st.ListJobsPage(ListJobsFilter{Tab: model.TabAll, HideApplied: HideAppliedActive})
+	if err != nil || allTabTotal != 5 || len(allTabFiltered) != 5 {
+		t.Fatalf("TabAll + HideAppliedActive: got %d (total=%d), want 5, err=%v", len(allTabFiltered), allTabTotal, err)
+	}
+	seenAllTab := map[int64]bool{}
+	for _, r := range allTabFiltered {
+		seenAllTab[r.ID] = true
+	}
+	if seenAllTab[activeOpenID] || !seenAllTab[active1ID] || !seenAllTab[active2ID] {
+		t.Fatalf("TabAll + HideAppliedActive should hide only open role #%d and keep active roles #%d/#%d, got %+v", activeOpenID, active1ID, active2ID, seenAllTab)
 	}
 
 	// ListNextQueueWithFilter / CountNextQueueWithFilter.
@@ -357,5 +387,4 @@ func TestHideAppliedCompaniesFiltering(t *testing.T) {
 	if totalAny, _, err := st.CountNextQueueWithFilter(HideAppliedAny); err != nil || totalAny != 1 {
 		t.Fatalf("CountNextQueueWithFilter(HideAppliedAny) = %d, err=%v; want 1", totalAny, err)
 	}
-	_ = pastOpenID
 }

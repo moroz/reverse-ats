@@ -24,7 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { saveWorkbenchHideApplied, type WorkbenchFilters } from "@/lib/params";
+import type { WorkbenchFilters } from "@/lib/params";
 import { Link, useRouter } from "@/lib/router";
 import {
   TABS,
@@ -132,6 +132,7 @@ export function Workbench({
   hiddenCompanyCount = 0,
   tabCounts,
   filters,
+  onHideAppliedChange,
   cvNamePrefix = "CV",
   essayModel,
 }: {
@@ -140,6 +141,7 @@ export function Workbench({
   hiddenCompanyCount?: number;
   tabCounts: Record<TabKey, number>;
   filters: WorkbenchFilters;
+  onHideAppliedChange: (mode: HideAppliedMode) => void;
   cvNamePrefix?: string;
   essayModel?: string;
 }) {
@@ -353,14 +355,14 @@ export function Workbench({
   const hasPrev = filters.offset > 0;
   const hasNext = to < total;
   const activeTab = TABS.find((t) => t.key === filters.tab);
-  const showHideApplied = filters.tab !== "active" && filters.tab !== "rejected";
+  const showHideApplied = (filters.tab === "shortlisted" || filters.tab === "review") && !filters.status;
 
-  const onHideAppliedChange = useCallback(
+  const handleHideAppliedSelect = useCallback(
     (mode: HideAppliedMode) => {
-      saveWorkbenchHideApplied(mode);
-      setParams({ hideApplied: mode === "none" ? null : mode });
+      setCursor(0);
+      onHideAppliedChange(mode);
     },
-    [setParams],
+    [onHideAppliedChange],
   );
 
   const dateCol: SortKey = activeSort === "updated" ? "updated" : activeSort === "posted" ? "posted" : "newest";
@@ -389,7 +391,7 @@ export function Workbench({
                   href={hrefWith({
                     tab: t.key === "shortlisted" ? null : t.key,
                     status: null,
-                    ...(t.key === "active" || t.key === "rejected" ? { hideApplied: null } : {}),
+                    ...(t.key !== "shortlisted" && t.key !== "review" ? { hideApplied: null } : {}),
                   })}
                   aria-current={current ? "page" : undefined}
                   onClick={() => setCursor(0)}
@@ -458,10 +460,11 @@ export function Workbench({
             {showHideApplied && (
               <Select
                 value={filters.hideApplied}
-                onValueChange={(v) => onHideAppliedChange(v as HideAppliedMode)}
+                onValueChange={(v) => handleHideAppliedSelect(v as HideAppliedMode)}
               >
                 <SelectTrigger
-                  aria-label="Applied company filter"
+                  aria-label="Filter companies by application history"
+                  title="Hide companies with active processes (applied, interviewing, offer) or any prior application"
                   className={cn(
                     "w-[12.5rem] bg-background",
                     filters.hideApplied !== "none" && "border-primary/45 bg-primary/5",
@@ -483,8 +486,17 @@ export function Workbench({
             {showHideApplied && filters.hideApplied !== "none" && hiddenCompanyCount > 0 && (
               <Tooltip>
                 <TooltipTrigger asChild>
-                  <Badge variant="outline" className="num rounded-md px-1.5 text-xs text-muted-foreground">
+                  <Badge
+                    variant="outline"
+                    tabIndex={0}
+                    className="num rounded-md px-1.5 text-xs text-muted-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
                     {hiddenCompanyCount} hidden
+                    <span className="sr-only">
+                      {" "}
+                      openings at companies where you{" "}
+                      {filters.hideApplied === "any" ? "have any prior application" : "already have an active process"}
+                    </span>
                   </Badge>
                 </TooltipTrigger>
                 <TooltipContent>

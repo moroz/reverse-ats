@@ -86,7 +86,12 @@ var OpenStatuses = []Status{
 }
 
 func IsActiveApplicationStatus(s Status) bool {
-	return s == StatusApplied || s == StatusInterviewing || s == StatusOffer
+	for _, st := range ActiveApplicationStatuses {
+		if st == s {
+			return true
+		}
+	}
+	return false
 }
 
 func IsAppliedStatus(s Status) bool {

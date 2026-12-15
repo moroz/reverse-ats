@@ -722,26 +722,47 @@ const (
 )
 
 func ParseHideAppliedMode(raw string) HideAppliedMode {
+	mode, _ := ParseHideAppliedModeWithDefault(raw, HideAppliedNone)
+	return mode
+}
+
+// ParseHideAppliedModeWithDefault parses a hideApplied query value.
+// Recognized values: ""/"none"/"off"/"false"/"0" -> HideAppliedNone,
+// "active" -> HideAppliedActive, "any"/"applied" -> HideAppliedAny.
+// Unrecognized values return (fallback, false).
+func ParseHideAppliedModeWithDefault(raw string, fallback HideAppliedMode) (HideAppliedMode, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none", "off", "false", "0":
+		return HideAppliedNone, true
 	case "active":
-		return HideAppliedActive
+		return HideAppliedActive, true
 	case "any", "applied":
-		return HideAppliedAny
+		return HideAppliedAny, true
 	default:
-		return HideAppliedNone
+		return fallback, false
 	}
+}
+
+func sqlStatusList(statuses []model.Status) string {
+	quoted := make([]string, len(statuses))
+	for i, st := range statuses {
+		quoted[i] = "'" + string(st) + "'"
+	}
+	return strings.Join(quoted, ",")
 }
 
 func appliedCompanyFilterSQL(mode HideAppliedMode) string {
 	switch mode {
 	case HideAppliedActive:
-		return `company_norm NOT IN (
-			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')
-		)`
+		return fmt.Sprintf(
+			`company_norm NOT IN (SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s))`,
+			sqlStatusList(model.ActiveApplicationStatuses),
+		)
 	case HideAppliedAny:
-		return `company_norm NOT IN (
-			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer', 'rejected', 'ghosted', 'withdrawn')
-		)`
+		return fmt.Sprintf(
+			`company_norm NOT IN (SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s))`,
+			sqlStatusList(model.AppliedStatuses),
+		)
 	default:
 		return ""
 	}
@@ -812,7 +833,9 @@ func buildWhere(f ListJobsFilter) (string, []any) {
 	}
 
 	if clause := appliedCompanyFilterSQL(f.HideApplied); clause != "" {
-		clauses = append(clauses, clause)
+		// Only exclude open candidate roles (new/shortlisted) so mixed queries like the
+		// "All" tab never hide the user's own applied/interviewing/offer records.
+		clauses = append(clauses, fmt.Sprintf("(status NOT IN (%s) OR %s)", sqlStatusList(model.OpenStatuses), clause))
 	}
 
 	if len(clauses) == 0 {
@@ -993,12 +1016,15 @@ func (s *Store) GetCompanyFlags(companyNorms []string) (map[string]model.Company
 	}
 	query := fmt.Sprintf(
 		`SELECT company_norm,
-		        SUM(CASE WHEN status IN ('applied','interviewing','offer','rejected','ghosted','withdrawn') THEN 1 ELSE 0 END) AS prior,
-		        SUM(CASE WHEN status IN ('applied','interviewing','offer') THEN 1 ELSE 0 END) AS active,
-		        SUM(CASE WHEN status IN ('new','shortlisted') THEN 1 ELSE 0 END) AS open
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS prior,
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS active,
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS open
 		 FROM jobs
 		 WHERE company_norm IN (%s)
 		 GROUP BY company_norm`,
+		sqlStatusList(model.AppliedStatuses),
+		sqlStatusList(model.ActiveApplicationStatuses),
+		sqlStatusList(model.OpenStatuses),
 		strings.Join(ph, ","),
 	)
 	rows, err := s.DB.Query(query, uniq...)
@@ -1267,7 +1293,7 @@ func (s *Store) UpsertApplication(jobID int64, p ApplicationPatch) (*model.Appli
 // GetActiveApplicationCompanies returns the set of company_norm values that currently
 // have an active application (applied, interviewing, or offer).
 func (s *Store) GetActiveApplicationCompanies() (map[string]bool, error) {
-	rows, err := s.DB.Query(`SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')`)
+	rows, err := s.DB.Query(fmt.Sprintf(`SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s)`, sqlStatusList(model.ActiveApplicationStatuses)))
 	if err != nil {
 		return nil, err
 	}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Dashboard } from "@/components/Dashboard";
 import { Header } from "@/components/Header";
@@ -17,6 +17,8 @@ import {
   getSavedWorkbenchHideApplied,
   parseFilters,
   parseHideApplied,
+  saveQueueHideApplied,
+  saveWorkbenchHideApplied,
 } from "@/lib/params";
 import { Link, RouterProvider, useRouter } from "@/lib/router";
 import { ThemeProvider } from "@/lib/theme";
@@ -50,17 +52,18 @@ function WorkbenchPage({
   cvNamePrefix: string;
   essayModel?: string;
 }) {
-  const { searchParams, refreshTick } = useRouter();
+  const { pathname, search, searchParams, navigate, refreshTick } = useRouter();
   const toast = useToast();
+  const [savedHideApplied, setSavedHideApplied] = useState<HideAppliedMode>(() => getSavedWorkbenchHideApplied());
   const parsedFilters = useMemo(() => parseFilters(searchParams), [searchParams]);
   const explicitHideApplied = searchParams.has("hideApplied");
-  const canUseSavedHideApplied =
+  const canUseHideApplied =
     (parsedFilters.tab === "shortlisted" || parsedFilters.tab === "review") && !parsedFilters.status;
-  const effectiveHideApplied: HideAppliedMode = explicitHideApplied
-    ? parsedFilters.hideApplied
-    : canUseSavedHideApplied
-      ? getSavedWorkbenchHideApplied()
-      : "none";
+  const effectiveHideApplied: HideAppliedMode = !canUseHideApplied
+    ? "none"
+    : explicitHideApplied
+      ? parsedFilters.hideApplied
+      : savedHideApplied;
   const filters = useMemo(
     () =>
       parsedFilters.hideApplied === effectiveHideApplied
@@ -76,6 +79,23 @@ function WorkbenchPage({
     return qs ? `?${qs}` : "";
   }, [searchParams, effectiveHideApplied]);
   const [page, setPage] = useState<JobsPageResponse | null>(null);
+
+  const handleHideAppliedChange = useCallback(
+    (mode: HideAppliedMode) => {
+      saveWorkbenchHideApplied(mode);
+      setSavedHideApplied(mode);
+      const next = new URLSearchParams(searchParams.toString());
+      if (mode === "none") next.delete("hideApplied");
+      else next.set("hideApplied", mode);
+      next.delete("page");
+      next.delete("offset");
+      const target = `${pathname}${next.size ? `?${next}` : ""}`;
+      if (target !== `${pathname}${search}`) {
+        navigate(target);
+      }
+    },
+    [pathname, search, searchParams, navigate],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -95,6 +115,7 @@ function WorkbenchPage({
       hiddenCompanyCount={page?.hiddenCompanyCount ?? 0}
       tabCounts={stats?.tabs ?? EMPTY_TABS}
       filters={filters}
+      onHideAppliedChange={handleHideAppliedChange}
       cvNamePrefix={cvNamePrefix}
       essayModel={essayModel}
     />
@@ -135,16 +156,29 @@ function DashboardPage() {
 }
 
 function QueuePage({ cvNamePrefix, essayModel }: { cvNamePrefix: string; essayModel?: string }) {
-  const { searchParams, refreshTick } = useRouter();
+  const { pathname, search, searchParams, navigate, refreshTick } = useRouter();
   const toast = useToast();
+  const [savedHideApplied, setSavedHideApplied] = useState<HideAppliedMode>(() => getSavedQueueHideApplied());
   const includeDuplicatesParam =
     searchParams.get("includeDuplicates") === "1" || searchParams.get("includeDuplicates") === "true";
   const hideApplied: HideAppliedMode = searchParams.has("hideApplied")
     ? parseHideApplied(searchParams.get("hideApplied"), "active")
     : includeDuplicatesParam
       ? "none"
-      : getSavedQueueHideApplied();
+      : savedHideApplied;
   const [data, setData] = useState<QueueResponse | null>(null);
+
+  const handleHideAppliedChange = useCallback(
+    (mode: HideAppliedMode) => {
+      saveQueueHideApplied(mode);
+      setSavedHideApplied(mode);
+      const target = mode === "active" ? "/queue" : `/queue?hideApplied=${mode}`;
+      if (target !== `${pathname}${search}`) {
+        navigate(target);
+      }
+    },
+    [pathname, search, navigate],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -168,7 +202,14 @@ function QueuePage({ cvNamePrefix, essayModel }: { cvNamePrefix: string; essayMo
       </div>
     );
   }
-  return <QueueView data={data} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />;
+  return (
+    <QueueView
+      data={data}
+      onHideAppliedChange={handleHideAppliedChange}
+      cvNamePrefix={cvNamePrefix}
+      essayModel={essayModel}
+    />
+  );
 }
 
 function PipelinePage() {
