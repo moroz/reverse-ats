@@ -62,6 +62,13 @@ func IsValidStatus(s string) bool {
 	return false
 }
 
+// ActiveApplicationStatuses are statuses indicating an ongoing application process at a company.
+var ActiveApplicationStatuses = []Status{
+	StatusApplied,
+	StatusInterviewing,
+	StatusOffer,
+}
+
 // AppliedStatuses are statuses indicating the user has actually submitted an application.
 var AppliedStatuses = []Status{
 	StatusApplied,
@@ -76,6 +83,10 @@ var AppliedStatuses = []Status{
 var OpenStatuses = []Status{
 	StatusNew,
 	StatusShortlisted,
+}
+
+func IsActiveApplicationStatus(s Status) bool {
+	return s == StatusApplied || s == StatusInterviewing || s == StatusOffer
 }
 
 func IsAppliedStatus(s Status) bool {
@@ -288,8 +299,9 @@ type RelatedJob struct {
 }
 
 type CompanyFlags struct {
-	Prior int `json:"prior"`
-	Open  int `json:"open"`
+	Prior  int `json:"prior"`
+	Active int `json:"active"`
+	Open   int `json:"open"`
 }
 
 type PipelineStats struct {

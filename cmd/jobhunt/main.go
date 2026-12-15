@@ -68,13 +68,13 @@ CRM & Web UI
   serve [--host ...] [--port ...]   alias for crm
   sync [--pull] [--push] [--stats] [--json]
                                     sync local Turso replica with remote Turso Cloud
-  next [-n N] [--include-duplicates] [--json]
+  next [-n N] [--include-duplicates | --hide-applied] [--json]
                                     show the next job(s) to apply to (queue_rank first, then shortlisted by score, skipping active duplicate companies)
-  queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
+  queue [list [--include-duplicates | --hide-applied] | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
                                     inspect or manage the explicit application queue in the DB
   apply [<id | next> ...] [--cdp] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
                                     launch visible Chromium (or dedicated Brave via --cdp) to prefill ATS forms from DB + config/applicant-profile.toml (never clicks Submit)
-  list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
+  list [--status S] [--min N] [--hide-active | --hide-applied] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
   applied <id> [<id> ...] [--note "..."]
@@ -619,6 +619,8 @@ func cmdList(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	statusStr := fs.String("status", "", "comma-separated status filter")
 	minScore := fs.Int("min", 0, "minimum triage score")
+	hideActive := fs.Bool("hide-active", false, "hide companies with an active applied/interviewing/offer job")
+	hideApplied := fs.Bool("hide-applied", false, "hide companies with any prior application (including rejected/ghosted/withdrawn)")
 	limit := fs.Int("limit", 50, "max rows")
 	asJSON := fs.Bool("json", false, "output JSON")
 	fields := fs.String("fields", "", "comma-separated JSON fields")
@@ -635,11 +637,18 @@ func cmdList(st *store.Store, args []string) error {
 			}
 		}
 	}
+	var hideMode store.HideAppliedMode
+	if *hideApplied {
+		hideMode = store.HideAppliedAny
+	} else if *hideActive {
+		hideMode = store.HideAppliedActive
+	}
 	rows, err := listJobs(st, store.ListJobsFilter{
-		Statuses: statuses,
-		MinScore: *minScore,
-		Sort:     store.SortScore,
-		Dir:      store.DirDesc,
+		Statuses:    statuses,
+		MinScore:    *minScore,
+		HideApplied: hideMode,
+		Sort:        store.SortScore,
+		Dir:         store.DirDesc,
 	}, *limit)
 	if err != nil {
 		return err
@@ -727,11 +736,18 @@ func cmdNext(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("next", flag.ContinueOnError)
 	n := fs.Int("n", 1, "number of upcoming jobs to show")
 	includeDups := fs.Bool("include-duplicates", false, "include companies with an active applied/interviewing/offer job")
+	hideApplied := fs.Bool("hide-applied", false, "also hide companies with any prior application (rejected/ghosted/withdrawn)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
 	}
-	rows, err := st.ListNextQueue(*n, *includeDups)
+	hideMode := store.HideAppliedActive
+	if *includeDups {
+		hideMode = store.HideAppliedNone
+	} else if *hideApplied {
+		hideMode = store.HideAppliedAny
+	}
+	rows, err := st.ListNextQueueWithFilter(*n, hideMode)
 	if err != nil {
 		return err
 	}
@@ -824,11 +840,18 @@ func cmdQueue(st *store.Store, args []string) error {
 		fs := flag.NewFlagSet("queue list", flag.ContinueOnError)
 		n := fs.Int("n", 20, "max jobs to show")
 		includeDups := fs.Bool("include-duplicates", false, "include active duplicate companies")
+		hideApplied := fs.Bool("hide-applied", false, "also hide companies with any prior application (rejected/ghosted/withdrawn)")
 		asJSON := fs.Bool("json", false, "output JSON")
 		if err := parseFlexibleFlags(fs, rest); err != nil {
 			return err
 		}
-		rows, err := st.ListNextQueue(*n, *includeDups)
+		hideMode := store.HideAppliedActive
+		if *includeDups {
+			hideMode = store.HideAppliedNone
+		} else if *hideApplied {
+			hideMode = store.HideAppliedAny
+		}
+		rows, err := st.ListNextQueueWithFilter(*n, hideMode)
 		if err != nil {
 			return err
 		}

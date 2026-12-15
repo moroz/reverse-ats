@@ -13,6 +13,7 @@ export const STATUSES = [
 
 export type Status = (typeof STATUSES)[number];
 export type RemoteMode = "remote" | "hybrid" | "onsite" | "unknown";
+export type HideAppliedMode = "none" | "active" | "any";
 export type SortKey = "score" | "company" | "title" | "status" | "salary" | "updated" | "posted" | "newest";
 export type SortDir = "asc" | "desc";
 
@@ -46,6 +47,7 @@ export interface JobListView {
   daysInStage: number | null;
   queueRank: number | null;
   priorApplications: number;
+  activeApplications?: number;
   otherOpenRoles: number;
 }
 
@@ -226,6 +228,8 @@ export interface QueueResponse {
   readyCount: number;
   stagedCount: number;
   skippedActiveCompanies: number;
+  skippedAppliedCompanies?: number;
+  hideApplied?: HideAppliedMode;
   includeDuplicates: boolean;
 }
 
@@ -340,6 +344,8 @@ export interface JobsPageResponse {
   total: number;
   offset: number;
   limit: number;
+  hideApplied?: HideAppliedMode;
+  hiddenCompanyCount?: number;
 }
 
 export interface PipelineColumn {

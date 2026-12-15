@@ -104,16 +104,34 @@ export function QueueRankBadge({ rank }: { rank: number | null | undefined }) {
   );
 }
 
-export function CompanyFlags({ prior, open }: { prior: number; open: number }) {
+export function CompanyFlags({
+  prior,
+  active = 0,
+  open,
+}: {
+  prior: number;
+  active?: number;
+  open: number;
+}) {
+  const past = Math.max(0, prior - active);
   return (
     <>
-      {prior > 0 && (
+      {active > 0 && (
+        <Badge
+          variant="outline"
+          className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-semibold text-amber-800 dark:text-amber-300"
+          title={`${active} active application${active > 1 ? "s" : ""} at this company (applied, interviewing, or offer)`}
+        >
+          Active ×{active}
+        </Badge>
+      )}
+      {past > 0 && (
         <Badge
           variant="outline"
           className="rounded-md border-orange-500/35 bg-orange-500/12 px-1.5 font-semibold text-orange-700 dark:text-orange-300"
-          title={`${prior} earlier application${prior > 1 ? "s" : ""} at this company`}
+          title={`${past} past application${past > 1 ? "s" : ""} at this company`}
         >
-          Reapply ×{prior}
+          Reapply ×{past}
         </Badge>
       )}
       {open > 0 && (

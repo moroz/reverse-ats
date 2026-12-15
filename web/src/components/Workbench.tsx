@@ -6,6 +6,7 @@ import {
   ArrowUpDown,
   ArrowUpNarrowWide,
   Ban,
+  Building2,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -23,9 +24,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCaption, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { WorkbenchFilters } from "@/lib/params";
+import { saveWorkbenchHideApplied, type WorkbenchFilters } from "@/lib/params";
 import { Link, useRouter } from "@/lib/router";
-import { TABS, type JobDetailView, type JobListView, type SortDir, type SortKey, type Status, type TabKey } from "@/lib/types";
+import {
+  TABS,
+  type HideAppliedMode,
+  type JobDetailView,
+  type JobListView,
+  type SortDir,
+  type SortKey,
+  type Status,
+  type TabKey,
+} from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { CompanyFlags, QueueRankBadge, RemotePill, SalaryBadge, ScoreBadge, StatusBadge } from "./job-badges";
 import { JobDetailPanel } from "./JobDetail";
@@ -119,6 +129,7 @@ function SortableHead({
 export function Workbench({
   items,
   total,
+  hiddenCompanyCount = 0,
   tabCounts,
   filters,
   cvNamePrefix = "CV",
@@ -126,6 +137,7 @@ export function Workbench({
 }: {
   items: JobListView[];
   total: number;
+  hiddenCompanyCount?: number;
   tabCounts: Record<TabKey, number>;
   filters: WorkbenchFilters;
   cvNamePrefix?: string;
@@ -208,8 +220,11 @@ export function Workbench({
     (patch: Record<string, string | number | null>) => {
       const next = new URLSearchParams(sp.toString());
       for (const [k, v] of Object.entries(patch)) {
-        if (v === null || v === "" || v === 0 || (k === "remote" && v === "all")) next.delete(k);
-        else next.set(k, String(v));
+        if (v === null || v === "" || v === 0 || (k === "remote" && v === "all") || (k === "hideApplied" && v === "none")) {
+          next.delete(k);
+        } else {
+          next.set(k, String(v));
+        }
       }
       if (!("page" in patch)) next.delete("page");
       next.delete("offset");
@@ -338,6 +353,15 @@ export function Workbench({
   const hasPrev = filters.offset > 0;
   const hasNext = to < total;
   const activeTab = TABS.find((t) => t.key === filters.tab);
+  const showHideApplied = filters.tab !== "active" && filters.tab !== "rejected";
+
+  const onHideAppliedChange = useCallback(
+    (mode: HideAppliedMode) => {
+      saveWorkbenchHideApplied(mode);
+      setParams({ hideApplied: mode === "none" ? null : mode });
+    },
+    [setParams],
+  );
 
   const dateCol: SortKey = activeSort === "updated" ? "updated" : activeSort === "posted" ? "posted" : "newest";
   const dateLabel = dateCol === "updated" ? "Updated" : dateCol === "posted" ? "Posted" : "Seen";
@@ -362,7 +386,11 @@ export function Workbench({
               return (
                 <Link
                   key={t.key}
-                  href={hrefWith({ tab: t.key === "shortlisted" ? null : t.key, status: null })}
+                  href={hrefWith({
+                    tab: t.key === "shortlisted" ? null : t.key,
+                    status: null,
+                    ...(t.key === "active" || t.key === "rejected" ? { hideApplied: null } : {}),
+                  })}
                   aria-current={current ? "page" : undefined}
                   onClick={() => setCursor(0)}
                   className={cn(
@@ -426,6 +454,45 @@ export function Workbench({
                 <SelectItem value="onsite">Onsite</SelectItem>
               </SelectContent>
             </Select>
+
+            {showHideApplied && (
+              <Select
+                value={filters.hideApplied}
+                onValueChange={(v) => onHideAppliedChange(v as HideAppliedMode)}
+              >
+                <SelectTrigger
+                  aria-label="Applied company filter"
+                  className={cn(
+                    "w-[12.5rem] bg-background",
+                    filters.hideApplied !== "none" && "border-primary/45 bg-primary/5",
+                  )}
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Building2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                    <SelectValue />
+                  </span>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">All companies</SelectItem>
+                  <SelectItem value="active">Hide active companies</SelectItem>
+                  <SelectItem value="any">Hide all applied</SelectItem>
+                </SelectContent>
+              </Select>
+            )}
+
+            {showHideApplied && filters.hideApplied !== "none" && hiddenCompanyCount > 0 && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Badge variant="outline" className="num rounded-md px-1.5 text-xs text-muted-foreground">
+                    {hiddenCompanyCount} hidden
+                  </Badge>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {hiddenCompanyCount} opening{hiddenCompanyCount === 1 ? "" : "s"} hidden at companies where you{" "}
+                  {filters.hideApplied === "any" ? "have any prior application" : "already have an active process"}
+                </TooltipContent>
+              </Tooltip>
+            )}
 
             <div className="flex items-center">
               <Select
@@ -592,7 +659,11 @@ export function Workbench({
                       </a>
                       {j.oneLiner && <div className="mt-0.5 truncate text-xs text-muted-foreground">{j.oneLiner}</div>}
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                        <CompanyFlags prior={j.priorApplications} open={j.otherOpenRoles} />
+                        <CompanyFlags
+                          prior={j.priorApplications}
+                          active={j.activeApplications}
+                          open={j.otherOpenRoles}
+                        />
                         <RemotePill remote={j.remote} />
                         {j.location && <span className="max-w-64 truncate">{j.location}</span>}
                         <SalaryBadge salary={j.salary} />

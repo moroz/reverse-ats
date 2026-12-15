@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/moroz/reverse-ats/internal/ingest"
+	"github.com/moroz/reverse-ats/internal/model"
 	"github.com/moroz/reverse-ats/internal/store"
 )
 
@@ -50,5 +51,55 @@ func TestListJobsEmptyIsNotNil(t *testing.T) {
 		if rows, err := listJobs(st, store.ListJobsFilter{}, limit); err != nil || rows == nil {
 			t.Errorf("limit %d: got %v, err %v", limit, rows, err)
 		}
+	}
+}
+
+func TestListJobsHideAppliedFilter(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	jsonl := strings.Join([]string{
+		`{"source":"test","url":"https://example.com/active/1","title":"Senior Go Engineer","company":"ActiveCo"}`,
+		`{"source":"test","url":"https://example.com/active/2","title":"Staff Go Engineer","company":"ActiveCo"}`,
+		`{"source":"test","url":"https://example.com/past/1","title":"Backend Engineer","company":"PastCo"}`,
+		`{"source":"test","url":"https://example.com/past/2","title":"Platform Engineer","company":"PastCo"}`,
+		`{"source":"test","url":"https://example.com/fresh/1","title":"Principal Engineer","company":"FreshCo"}`,
+	}, "\n") + "\n"
+	if _, err := ingest.IngestReader(st, strings.NewReader(jsonl), "test"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.SetStatus(1, "applied", "cli", "")
+	_ = st.SetStatus(2, "shortlisted", "cli", "")
+	_ = st.SetStatus(3, "rejected", "cli", "")
+	_ = st.SetStatus(4, "shortlisted", "cli", "")
+	_ = st.SetStatus(5, "shortlisted", "cli", "")
+
+	activeRows, err := listJobs(st, store.ListJobsFilter{
+		Statuses:    []model.Status{model.StatusShortlisted},
+		HideApplied: store.HideAppliedActive,
+		Sort:        store.SortScore,
+		Dir:         store.DirDesc,
+	}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(activeRows) != 2 {
+		t.Fatalf("HideAppliedActive: got %d rows, want 2", len(activeRows))
+	}
+
+	anyRows, err := listJobs(st, store.ListJobsFilter{
+		Statuses:    []model.Status{model.StatusShortlisted},
+		HideApplied: store.HideAppliedAny,
+		Sort:        store.SortScore,
+		Dir:         store.DirDesc,
+	}, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(anyRows) != 1 || anyRows[0].Company != "FreshCo" {
+		t.Fatalf("HideAppliedAny: got %+v, want only FreshCo", anyRows)
 	}
 }

@@ -239,3 +239,123 @@ func TestQueueHelpersAndBatchApplications(t *testing.T) {
 		t.Fatalf("unexpected batched application record: %+v", apps[id2])
 	}
 }
+
+func TestHideAppliedCompaniesFiltering(t *testing.T) {
+	st, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// ActiveCo: 2 active processes (applied + interviewing) + 1 shortlisted opening.
+	_, _, err = st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/active/1",
+		Company: "ActiveCo",
+		Title:   "Senior Backend Engineer",
+		Status:  model.StatusApplied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/active/2",
+		Company: "ActiveCo",
+		Title:   "Staff Platform Engineer",
+		Status:  model.StatusInterviewing,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeOpenID, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/active/3",
+		Company: "ActiveCo",
+		Title:   "Principal Go Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// PastCo: 1 rejected prior application + 1 shortlisted opening.
+	_, _, err = st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/past/1",
+		Company: "PastCo",
+		Title:   "Backend Engineer",
+		Status:  model.StatusRejected,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pastOpenID, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/past/2",
+		Company: "PastCo",
+		Title:   "Staff Go Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// FreshCo: 1 shortlisted opening, no prior applications.
+	freshOpenID, _, err := st.CreateManualJob(CreateManualJobInput{
+		URL:     "https://jobs.example.com/fresh/1",
+		Company: "FreshCo",
+		Title:   "Senior Fullstack Engineer",
+		Status:  model.StatusShortlisted,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify GetCompanyFlags distinguishes Active vs Prior.
+	flags, err := st.GetCompanyFlags([]string{"activeco", "pastco", "freshco"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if flags["activeco"].Active != 2 || flags["activeco"].Prior != 2 || flags["activeco"].Open != 1 {
+		t.Fatalf("unexpected activeco flags: %+v", flags["activeco"])
+	}
+	if flags["pastco"].Active != 0 || flags["pastco"].Prior != 1 || flags["pastco"].Open != 1 {
+		t.Fatalf("unexpected pastco flags: %+v", flags["pastco"])
+	}
+	if flags["freshco"].Active != 0 || flags["freshco"].Prior != 0 || flags["freshco"].Open != 1 {
+		t.Fatalf("unexpected freshco flags: %+v", flags["freshco"])
+	}
+
+	// ListJobsPage on shortlisted tab.
+	allRows, allTotal, err := st.ListJobsPage(ListJobsFilter{Tab: model.TabShortlisted, HideApplied: HideAppliedNone})
+	if err != nil || allTotal != 3 || len(allRows) != 3 {
+		t.Fatalf("HideAppliedNone: got %d (total=%d), err=%v", len(allRows), allTotal, err)
+	}
+	activeFiltered, activeTotal, err := st.ListJobsPage(ListJobsFilter{Tab: model.TabShortlisted, HideApplied: HideAppliedActive})
+	if err != nil || activeTotal != 2 || len(activeFiltered) != 2 {
+		t.Fatalf("HideAppliedActive: got %d (total=%d), err=%v", len(activeFiltered), activeTotal, err)
+	}
+	for _, r := range activeFiltered {
+		if r.ID == activeOpenID {
+			t.Fatalf("HideAppliedActive should exclude ActiveCo #%d", activeOpenID)
+		}
+	}
+	anyFiltered, anyTotal, err := st.ListJobsPage(ListJobsFilter{Tab: model.TabShortlisted, HideApplied: HideAppliedAny})
+	if err != nil || anyTotal != 1 || len(anyFiltered) != 1 || anyFiltered[0].ID != freshOpenID {
+		t.Fatalf("HideAppliedAny: got %+v (total=%d), want only FreshCo #%d, err=%v", anyFiltered, anyTotal, freshOpenID, err)
+	}
+
+	// ListNextQueueWithFilter / CountNextQueueWithFilter.
+	qNone, err := st.ListNextQueueWithFilter(10, HideAppliedNone)
+	if err != nil || len(qNone) != 3 {
+		t.Fatalf("queue HideAppliedNone: got %d, err=%v", len(qNone), err)
+	}
+	qActive, err := st.ListNextQueueWithFilter(10, HideAppliedActive)
+	if err != nil || len(qActive) != 2 {
+		t.Fatalf("queue HideAppliedActive: got %d, err=%v", len(qActive), err)
+	}
+	qAny, err := st.ListNextQueueWithFilter(10, HideAppliedAny)
+	if err != nil || len(qAny) != 1 || qAny[0].ID != freshOpenID {
+		t.Fatalf("queue HideAppliedAny: got %+v, want only FreshCo #%d, err=%v", qAny, freshOpenID, err)
+	}
+	if totalAny, _, err := st.CountNextQueueWithFilter(HideAppliedAny); err != nil || totalAny != 1 {
+		t.Fatalf("CountNextQueueWithFilter(HideAppliedAny) = %d, err=%v; want 1", totalAny, err)
+	}
+	_ = pastOpenID
+}

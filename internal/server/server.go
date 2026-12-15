@@ -310,9 +310,10 @@ type JobListView struct {
 	UpdatedRel        string  `json:"updatedRel"`
 	Applied           *string `json:"applied"`
 	DaysInStage       *int    `json:"daysInStage"`
-	QueueRank         *int    `json:"queueRank"`
-	PriorApplications int     `json:"priorApplications"`
-	OtherOpenRoles    int     `json:"otherOpenRoles"`
+	QueueRank          *int    `json:"queueRank"`
+	PriorApplications  int     `json:"priorApplications"`
+	ActiveApplications int     `json:"activeApplications"`
+	OtherOpenRoles     int     `json:"otherOpenRoles"`
 }
 
 type RelatedJobView struct {
@@ -503,6 +504,10 @@ func (s *Server) toListViews(rows []model.JobRow) ([]JobListView, error) {
 		if model.IsAppliedStatus(j.Status) {
 			selfPrior = 1
 		}
+		selfActive := 0
+		if model.IsActiveApplicationStatus(j.Status) {
+			selfActive = 1
+		}
 		tr := store.ParseTriageJSON(j.TriageJSON)
 		var verdict, oneLiner *string
 		if tr != nil {
@@ -540,9 +545,10 @@ func (s *Server) toListViews(rows []model.JobRow) ([]JobListView, error) {
 			UpdatedRel:        s.formatRelativeDay(j.UpdatedAt),
 			Applied:           applied,
 			DaysInStage:       s.daysSince(stageRef),
-			QueueRank:         j.QueueRank,
-			PriorApplications: max(0, f.Prior-selfPrior),
-			OtherOpenRoles:    max(0, f.Open-selfOpen),
+			QueueRank:          j.QueueRank,
+			PriorApplications:  max(0, f.Prior-selfPrior),
+			ActiveApplications: max(0, f.Active-selfActive),
+			OtherOpenRoles:     max(0, f.Open-selfOpen),
 		}
 	}
 	return out, nil
@@ -713,8 +719,14 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 	if limit > 500 {
 		limit = 500
 	}
-	includeDups := c.QueryParam("includeDuplicates") == "1" || c.QueryParam("includeDuplicates") == "true"
-	rows, err := s.store.ListNextQueue(limit, includeDups)
+	hideApplied := store.HideAppliedActive
+	if rawHide := strings.TrimSpace(c.QueryParam("hideApplied")); rawHide != "" {
+		hideApplied = store.ParseHideAppliedMode(rawHide)
+	} else if c.QueryParam("includeDuplicates") == "1" || c.QueryParam("includeDuplicates") == "true" {
+		hideApplied = store.HideAppliedNone
+	}
+	includeDups := hideApplied == store.HideAppliedNone
+	rows, err := s.store.ListNextQueueWithFilter(limit, hideApplied)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
@@ -742,21 +754,30 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	totalWithoutDups, explicitWithoutDups, err := s.store.CountNextQueue(false)
+	totalWithDups, explicitWithDups, err := s.store.CountNextQueueWithFilter(store.HideAppliedNone)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	totalWithDups, explicitWithDups, err := s.store.CountNextQueue(true)
+	totalWithoutActive, explicitWithoutActive, err := s.store.CountNextQueueWithFilter(store.HideAppliedActive)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
-	totalCount := totalWithoutDups
-	explicitCount := explicitWithoutDups
-	if includeDups {
-		totalCount = totalWithDups
-		explicitCount = explicitWithDups
+	totalCount, explicitCount := totalWithoutActive, explicitWithoutActive
+	switch hideApplied {
+	case store.HideAppliedNone:
+		totalCount, explicitCount = totalWithDups, explicitWithDups
+	case store.HideAppliedAny:
+		totalCount, explicitCount, err = s.store.CountNextQueueWithFilter(store.HideAppliedAny)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+		}
 	}
-	skippedActiveCompanies := max(0, totalWithDups-totalWithoutDups)
+	skippedActiveCompanies := max(0, totalWithDups-totalWithoutActive)
+	skippedAppliedCompanies := max(0, totalWithDups-totalCount)
+	hideAppliedStr := string(hideApplied)
+	if hideAppliedStr == "" {
+		hideAppliedStr = "none"
+	}
 
 	items := make([]QueueItemView, len(rows))
 	readyCount := 0
@@ -848,13 +869,15 @@ func (s *Server) handleNextQueue(c *echo.Context) error {
 	}
 
 	return c.JSON(http.StatusOK, map[string]any{
-		"items":                  items,
-		"total":                  totalCount,
-		"explicitCount":          explicitCount,
-		"readyCount":             readyCount,
-		"stagedCount":            stagedCount,
-		"skippedActiveCompanies": skippedActiveCompanies,
-		"includeDuplicates":      includeDups,
+		"items":                   items,
+		"total":                   totalCount,
+		"explicitCount":           explicitCount,
+		"readyCount":              readyCount,
+		"stagedCount":             stagedCount,
+		"skippedActiveCompanies":  skippedActiveCompanies,
+		"skippedAppliedCompanies": skippedAppliedCompanies,
+		"hideApplied":             hideAppliedStr,
+		"includeDuplicates":       includeDups,
 	})
 }
 
@@ -1025,16 +1048,18 @@ func parseListFilters(q url.Values) store.ListJobsFilter {
 		}
 	}
 	search := normalize.TruncateRunes(q.Get("q"), 200)
+	hideApplied := store.ParseHideAppliedMode(q.Get("hideApplied"))
 	return store.ListJobsFilter{
-		Tab:      tab,
-		Status:   st,
-		Query:    search,
-		MinScore: minScore,
-		Remote:   remote,
-		Sort:     sortKey,
-		Dir:      dir,
-		Limit:    limit,
-		Offset:   offset,
+		Tab:         tab,
+		Status:      st,
+		Query:       search,
+		MinScore:    minScore,
+		Remote:      remote,
+		HideApplied: hideApplied,
+		Sort:        sortKey,
+		Dir:         dir,
+		Limit:       limit,
+		Offset:      offset,
 	}
 }
 
@@ -1044,15 +1069,31 @@ func (s *Server) handleListJobs(c *echo.Context) error {
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
+	hiddenCompanyCount := 0
+	if f.HideApplied != store.HideAppliedNone {
+		unfiltered := f
+		unfiltered.HideApplied = store.HideAppliedNone
+		unfilteredTotal, err := s.store.CountJobs(unfiltered)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
+		}
+		hiddenCompanyCount = max(0, unfilteredTotal-total)
+	}
 	views, err := s.toListViews(rows)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
+	hideAppliedStr := string(f.HideApplied)
+	if hideAppliedStr == "" {
+		hideAppliedStr = "none"
+	}
 	return c.JSON(http.StatusOK, map[string]any{
-		"items":  views,
-		"total":  total,
-		"offset": f.Offset,
-		"limit":  f.Limit,
+		"items":              views,
+		"total":              total,
+		"offset":             f.Offset,
+		"limit":              f.Limit,
+		"hideApplied":        hideAppliedStr,
+		"hiddenCompanyCount": hiddenCompanyCount,
 	})
 }
 
@@ -1728,10 +1769,11 @@ func (s *Server) handleInboxDashboard(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
 	}
 	topRows, err := s.store.ListJobs(store.ListJobsFilter{
-		Status: model.StatusShortlisted,
-		Sort:   store.SortScore,
-		Dir:    store.DirDesc,
-		Limit:  8,
+		Status:      model.StatusShortlisted,
+		HideApplied: store.HideAppliedActive,
+		Sort:        store.SortScore,
+		Dir:         store.DirDesc,
+		Limit:       8,
 	})
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error()).Wrap(err)
