@@ -19,6 +19,7 @@ type AppliedJob struct {
 }
 
 var ATSSenderDomains = map[string]struct{}{
+	"calendly.com": {}, "cal.com": {}, "goodtime.io": {}, "scheduling.com": {},
 	"greenhouse.io": {}, "greenhouse-mail.io": {}, "lever.co": {}, "hire.lever.co": {},
 	"ashbyhq.com": {}, "ashby.com": {}, "workablemail.com": {}, "workable.com": {},
 	"recruitee.com": {}, "recruiteemail.com": {}, "recruitee.io": {},

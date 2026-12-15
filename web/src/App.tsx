@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft } from "lucide-react";
+import { InterviewCalendarPage } from "@/components/Interviews";
 import { Dashboard } from "@/components/Dashboard";
 import { Header } from "@/components/Header";
 import { JobDetailPanel } from "@/components/JobDetail";
@@ -313,6 +314,8 @@ function Shell() {
       <div className="min-h-0 flex-1 overflow-hidden">
         {pathname.startsWith("/dashboard") || pathname.startsWith("/inbox") ? (
           <DashboardPage />
+        ) : pathname === "/calendar" ? (
+          <InterviewCalendarPage />
         ) : pathname.startsWith("/queue") ? (
           <QueuePage cvNamePrefix={cvNamePrefix} essayModel={essayModel} />
         ) : pathname.startsWith("/pipeline") ? (

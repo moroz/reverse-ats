@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS inbox_items (
 CREATE INDEX IF NOT EXISTS inbox_items_state ON inbox_items(action_state, received_at DESC);
 CREATE INDEX IF NOT EXISTS inbox_items_job ON inbox_items(job_id, received_at DESC);
 
+` + interviewsTable + ";\n" + interviewsIndex + `
+
 CREATE TABLE IF NOT EXISTS applications (
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   apply_url TEXT,

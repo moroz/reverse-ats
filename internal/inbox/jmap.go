@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -46,11 +47,12 @@ type JmapMetadataRecord struct {
 // Email/set update to move matched confirmations/rejections from INBOX to Archive.
 // It never destroys/deletes mail, sends mail, or modifies read flags.
 type JmapClient struct {
-	sessionURL string
-	token      string
-	client     *http.Client
-	apiURL     string
-	accountID  string
+	sessionURL  string
+	token       string
+	client      *http.Client
+	downloadURL string
+	apiURL      string
+	accountID   string
 }
 
 func NewJmapClient(token, sessionURL string) *JmapClient {
@@ -85,6 +87,7 @@ func (c *JmapClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("JMAP session failed: %s", resp.Status)
 	}
 	var session struct {
+		DownloadURL     string            `json:"downloadUrl"`
 		APIURL          string            `json:"apiUrl"`
 		PrimaryAccounts map[string]string `json:"primaryAccounts"`
 		Accounts        map[string]any    `json:"accounts"`
@@ -105,6 +108,7 @@ func (c *JmapClient) Connect(ctx context.Context) error {
 	if accID == "" {
 		return errors.New("JMAP session has no mail account")
 	}
+	c.downloadURL = session.DownloadURL
 	c.apiURL = session.APIURL
 	c.accountID = accID
 	return nil
@@ -498,7 +502,7 @@ func (c *JmapClient) FetchBodies(ctx context.Context, ids []string, maxBytes int
 		chunk := ids[i:min(i+50, len(ids))]
 		res, err := c.call(ctx, "Email/get", map[string]any{
 			"ids":                 chunk,
-			"properties":          []string{"id", "textBody", "htmlBody", "bodyValues"},
+			"properties":          []string{"id", "textBody", "htmlBody", "bodyValues", "bodyStructure", "attachments"},
 			"fetchTextBodyValues": true,
 			"fetchHTMLBodyValues": true,
 			"maxBodyValueBytes":   maxBytes,
@@ -545,7 +549,93 @@ func (c *JmapClient) FetchBodies(ctx context.Context, ids []string, maxBytes int
 			if plain == "" && htmlBody != "" {
 				plain = strings.TrimSpace(normalize.HTMLToText(htmlBody))
 			}
-			out[id] = EmailBody{Text: plain, HTML: htmlBody}
+			calendars, err := c.readCalendars(ctx, e, bvMap, maxBytes)
+			if err != nil {
+				return nil, err
+			}
+			out[id] = EmailBody{Text: plain, HTML: htmlBody, Calendars: calendars}
+		}
+	}
+	return out, nil
+}
+
+func calendarPart(typ, name string) bool {
+	typ, _, _ = strings.Cut(strings.ToLower(typ), ";")
+	return typ == "text/calendar" || typ == "application/ics" || typ == "application/icalendar" || strings.HasSuffix(strings.ToLower(name), ".ics")
+}
+
+// JMAP can expose a calendar inline or as a separate attachment. Only fetch
+// calendar blobs from the authenticated session's download template.
+func (c *JmapClient) readCalendars(ctx context.Context, email, values map[string]any, limit int) ([]string, error) {
+	var parts []map[string]any
+	var walk func(any)
+	walk = func(raw any) {
+		p, ok := raw.(map[string]any)
+		if !ok {
+			return
+		}
+		typ, _ := p["type"].(string)
+		name, _ := p["name"].(string)
+		if strings.EqualFold(typ, "message/rfc822") {
+			return
+		}
+		if calendarPart(typ, name) {
+			parts = append(parts, p)
+		}
+		subs, _ := p["subParts"].([]any)
+		for _, sub := range subs {
+			walk(sub)
+		}
+	}
+	walk(email["bodyStructure"])
+	attachments, _ := email["attachments"].([]any)
+	for _, a := range attachments {
+		walk(a)
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range parts {
+		pid, _ := p["partId"].(string)
+		blob, _ := p["blobId"].(string)
+		size, _ := p["size"].(float64)
+		if size > float64(limit) || len(out) >= 8 {
+			continue
+		}
+		key := blob
+		if key == "" {
+			key = pid
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		bv, _ := values[pid].(map[string]any)
+		if val, ok := bv["value"].(string); ok && val != "" && bv["isTruncated"] != true {
+			out = append(out, val)
+			continue
+		}
+		if c.downloadURL == "" || blob == "" {
+			continue
+		}
+		u := strings.NewReplacer("{accountId}", url.PathEscape(c.accountID), "{blobId}", url.PathEscape(blob), "{name}", "invite.ics", "{type}", "text%2Fcalendar").Replace(c.downloadURL)
+		req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+		if err != nil {
+			return nil, errors.New("invalid calendar download template")
+		}
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		client := *c.client
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, errors.New("calendar attachment unavailable")
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			return nil, errors.New("could not read calendar attachment")
+		}
+		if len(data) <= limit {
+			out = append(out, string(data))
 		}
 	}
 	return out, nil

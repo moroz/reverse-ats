@@ -1,4 +1,5 @@
 import type {
+  InterviewCalendar,
   ApplicationPatch,
   ApplyStageResult,
   HideAppliedMode,
@@ -32,6 +33,14 @@ async function call<T>(url: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
+  interviews: () => call<InterviewCalendar>("/api/interviews"),
+  schedule: (jobId: number, start: string, end?: string) =>
+    call<void>("/api/interviews", { method: "POST", body: JSON.stringify({ jobId, start, end }) }),
+  changeInterview: (id: string, patch: { jobId: number } | { hidden: true }) =>
+    call<void>(`/api/interviews/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  scanCalendar: () => call<InboxScanResponse>("/api/inbox/scan", {
+    method: "POST", body: JSON.stringify({ calendarOnly: true, sinceDays: 60 }),
+  }),
   meta: () => call<MetaResponse>("/api/meta"),
   stats: () => call<StatsResponse>("/api/stats"),
   jobs: (search: string) => call<JobsPageResponse>(`/api/jobs${search ? `?${search.replace(/^\?/, "")}` : ""}`),
