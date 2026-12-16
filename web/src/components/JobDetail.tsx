@@ -49,6 +49,7 @@ import {
   type Status,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { RoleInterviews } from "./Interviews";
 import { EmailViewerDialog, InboxLabelBadge } from "./EmailViewerDialog";
 import {
   EssayCountBadge,
@@ -376,6 +377,7 @@ export function JobDetailPanel({
           </div>
         </div>
 
+        <RoleInterviews key={j.id} jobId={j.id} active={j.status === "applied" || j.status === "interviewing" || j.status === "offer"} />
         <div className="flex flex-wrap items-center gap-2">
           {effectiveApplyUrl ? (
             <>

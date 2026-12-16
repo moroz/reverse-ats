@@ -116,6 +116,12 @@ Configs used to be `config/*.jsonc` and are now `config/*.toml`; `jobhunt` stops
 - `jobhunt apply [<id | next> ...] [--fetch-form] [--install] [--cv PATH] [--chromium PATH]` — fetches ATS form schemas or launches visible Chromium via Playwright to prefill forms (never clicks Submit).
 - `jobhunt list`, `show`, `add`, `applied`, `status`, `note`, `stats` — core tracker operations.
 
+### Interview calendar
+- Open **Calendar** for a month view and upcoming interviews in the browser's time zone. Click an interview to open its role. The role also links back to the date. You can add a time manually, change the linked role or remove a meeting without changing the application or sending a reply.
+- Regular inbox scans import timed, one-off calendar invites for matched applications. Repeated invitations, updates and cancellations use the calendar UID and revision. The tracker stores a company-scoped digest of the identifier, time, source, application and update metadata. Raw calendar data is never saved to the calendar.
+- **Scan invitations** or `jobhunt inbox --calendar-only --since 60` checks configured mailboxes again, including already-seen messages, without archiving, running agent review, or changing application status. `jobhunt interviews --json` lists the resulting schedule.
+- Review uncertain role matches and times inferred from explicit, time-zoned email confirmations. Availability links, recurring series, all-day dates, and unsupported or missing time zones require manual entry. Scans use the inbox routing rules, so invitations from third-party schedulers such as Calendly to a personal address may be missed. Multiple notifications for the same role and start time share one calendar entry. Changing the role or removing the entry applies to all visible copies.
+
 ### Privacy-gated Inbox Scan
 - `jobhunt inbox [--since DAYS] [--archive | --no-archive] [--backfill] [--dry-run] [--llm-verify] [--json]`
   - Stage 1 checks routing headers only (`From`, plus `To`/`Delivered-To`/`X-Delivered-To` when `aliasDomain` or `plusAddress` is configured).

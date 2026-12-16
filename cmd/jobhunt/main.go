@@ -87,10 +87,11 @@ CRM & Web UI
   app cover-letter <id> [--print-path] [--json]
                                     compile/materialize a per-company cover letter PDF via Typst
   app list [--json]
+  interviews [--json]                list linked interview times and roles
   stats [--json]
 
 Inbox
-  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--reclassify] [--backfill] [--dry-run] [--llm-verify] [--json]
+  inbox [--since DAYS] [--archive | --no-archive] [--archive-mailbox NAME] [--reclassify] [--backfill] [--calendar-only] [--dry-run] [--llm-verify] [--json]
                                     privacy-gated JMAP/IMAP scan (compresses & encrypts matched emails; requires JOBHUNT_SECRET_KEY_BASE unless storeEmails = false)
   inbox list [--state open|handled|all] [--json]
                                     list persisted inbox items (metadata only)
@@ -223,6 +224,8 @@ func run(args []string) error {
 		cmdErr = cmdNote(st, rest)
 	case "app":
 		cmdErr = cmdApp(ctx, st, paths, rest)
+	case "interviews":
+		cmdErr = cmdInterviews(st, rest)
 	case "stats":
 		cmdErr = cmdStats(st, rest)
 	case "inbox":
@@ -252,7 +255,7 @@ func run(args []string) error {
 
 func isReadOnlyCommand(cmd string, rest []string) bool {
 	switch cmd {
-	case "list", "next", "show", "stats":
+	case "list", "next", "show", "stats", "interviews":
 		return true
 	case "queue":
 		return len(rest) == 0 || rest[0] == "list" || strings.HasPrefix(rest[0], "-")
@@ -1039,6 +1042,37 @@ func cmdApply(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	return err
 }
 
+func cmdInterviews(st *store.Store, args []string) error {
+	fs := flag.NewFlagSet("interviews", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	list, err := st.Interviews()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		printJSON(list)
+		return nil
+	}
+	if len(list) == 0 {
+		fmt.Println("No interviews found. Run jobhunt inbox --calendar-only to check existing invitations.")
+	}
+	for _, v := range list {
+		t, err := time.Parse(time.RFC3339, v.Start)
+		if err != nil {
+			return err
+		}
+		review := ""
+		if v.Review {
+			review = " [review]"
+		}
+		fmt.Printf("%s  #%d %s — %s%s\n", t.Local().Format("Mon 02 Jan 2006 15:04 MST"), v.JobID, v.Company, v.Title, review)
+	}
+	return nil
+}
+
 func cmdShow(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("show", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
@@ -1742,6 +1776,7 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	fs := flag.NewFlagSet("inbox", flag.ContinueOnError)
 	since := fs.Int("since", 60, "lookback days")
 	dryRun := fs.Bool("dry-run", false, "do not mutate DB or archive mail")
+	calendarOnly := fs.Bool("calendar-only", false, "rescan matched mail for interviews only, without classifying or archiving")
 	backfill := fs.Bool("backfill", false, "re-fetch and re-encrypt already-seen matched emails")
 	reclassify := fs.Bool("reclassify", false, "re-fetch and re-classify already-seen unarchived emails with current rules/LLM and archive newly confirmed ones")
 	archiveFlag := fs.Bool("archive", false, "archive matched confirmations and rejections out of INBOX")
@@ -1778,18 +1813,23 @@ func cmdInbox(ctx context.Context, st *store.Store, paths config.Paths, args []s
 		}
 	}
 	res, err := inbox.Scan(ctx, st, inbox.ScanOptions{
-		InboxConfig: cfg,
-		SinceDays:   *since,
-		DryRun:      *dryRun,
-		Backfill:    *backfill,
-		Reclassify:  *reclassify,
-		LLM:         llmCfg,
+		InboxConfig:  cfg,
+		SinceDays:    *since,
+		DryRun:       *dryRun,
+		CalendarOnly: *calendarOnly,
+		Backfill:     *backfill,
+		Reclassify:   *reclassify,
+		LLM:          llmCfg,
 	})
 	if err != nil {
 		return err
 	}
 	if *asJSON {
 		printJSON(res)
+		return nil
+	}
+	if *calendarOnly {
+		fmt.Printf("Checked %d messages, found %d calendar entries including updates and cancellations.\n", res.Scanned, res.Related)
 		return nil
 	}
 	hdrs := "From only"

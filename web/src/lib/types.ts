@@ -375,3 +375,20 @@ export interface MetaResponse {
 export function isStatus(v: unknown): v is Status {
   return typeof v === "string" && (STATUSES as readonly string[]).includes(v);
 }
+
+export interface InterviewRole {
+  jobId: number;
+  company: string;
+  title: string;
+}
+export interface Interview extends InterviewRole {
+  id: string;
+  start: string;
+  end?: string;
+  review: boolean;
+  source: "manual" | "invite" | "email";
+}
+export interface InterviewCalendar {
+  events: Interview[];
+  roles: InterviewRole[];
+}

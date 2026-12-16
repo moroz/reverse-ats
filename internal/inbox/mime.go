@@ -221,8 +221,9 @@ func headerParam(hdr, name string) string {
 // EmailBody holds both extracted plain text (used for classification & clean reading)
 // and optional HTML body (for sandboxed rich viewing in the CRM UI).
 type EmailBody struct {
-	Text string
-	HTML string
+	Calendars []string `json:"-"`
+	Text      string
+	HTML      string
 }
 
 // ExtractText extracts readable text from a raw RFC 5322 / MIME email (prefers text/plain, falls back to stripped HTML).
@@ -232,16 +233,17 @@ func ExtractText(raw []byte) string {
 
 // ExtractBody extracts both plain text and HTML from a raw RFC 5322 / MIME email.
 func ExtractBody(raw []byte) EmailBody {
-	text, html := extractBodyDepth(raw, 0)
+	var calendars []string
+	text, html := extractBodyDepth(raw, 0, &calendars)
 	text = strings.TrimSpace(text)
 	html = strings.TrimSpace(html)
 	if text == "" && html != "" {
 		text = strings.TrimSpace(normalize.HTMLToText(html))
 	}
-	return EmailBody{Text: text, HTML: html}
+	return EmailBody{Text: text, HTML: html, Calendars: calendars}
 }
 
-func extractBodyDepth(raw []byte, depth int) (plainOut string, htmlOut string) {
+func extractBodyDepth(raw []byte, depth int, calendars *[]string) (plainOut string, htmlOut string) {
 	headers, body := splitHeaderBody(raw)
 	ctype := strings.ToLower(headers["content-type"])
 	if ctype == "" {
@@ -265,7 +267,7 @@ func extractBodyDepth(raw []byte, depth int) (plainOut string, htmlOut string) {
 			}
 			p = bytes.TrimPrefix(p, []byte("\r\n"))
 			p = bytes.TrimPrefix(p, []byte("\n"))
-			pt, ph := extractBodyDepth(p, depth+1)
+			pt, ph := extractBodyDepth(p, depth+1, calendars)
 			if strings.TrimSpace(pt) != "" {
 				plainParts = append(plainParts, pt)
 			}
@@ -275,7 +277,8 @@ func extractBodyDepth(raw []byte, depth int) (plainOut string, htmlOut string) {
 		}
 		return strings.Join(plainParts, "\n"), strings.Join(htmlParts, "\n")
 	}
-	if !strings.HasPrefix(ctype, "text/") {
+	isCalendar := calendarPart(ctype, headerParam(headers["content-disposition"], "filename")) || calendarPart(ctype, headerParam(headers["content-type"], "name"))
+	if !isCalendar && !strings.HasPrefix(ctype, "text/") {
 		return "", ""
 	}
 	cte := strings.ToLower(strings.TrimSpace(headers["content-transfer-encoding"]))
@@ -298,6 +301,10 @@ func extractBodyDepth(raw []byte, depth int) (plainOut string, htmlOut string) {
 		charset = "utf-8"
 	}
 	text := decodeCharset(data, charset)
+	if isCalendar {
+		*calendars = append(*calendars, text)
+		return "", ""
+	}
 	if strings.HasPrefix(ctype, "text/html") {
 		return "", text
 	}

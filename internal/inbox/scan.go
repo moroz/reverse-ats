@@ -39,12 +39,13 @@ type Match struct {
 
 type ScanOptions struct {
 	config.InboxConfig
-	SinceDays  int
-	DryRun     bool
-	Backfill   bool
-	Reclassify bool
-	LLM        *config.LLMConfig
-	Cipher     *mailcrypto.Cipher
+	CalendarOnly bool
+	SinceDays    int
+	DryRun       bool
+	Backfill     bool
+	Reclassify   bool
+	LLM          *config.LLMConfig
+	Cipher       *mailcrypto.Cipher
 }
 
 type ScanResult struct {
@@ -497,45 +498,47 @@ func scanMailboxView(
 		hash := hex.EncodeToString(sum[:])
 
 		var seen int
-		if err := st.DB.QueryRow("SELECT 1 FROM inbox_seen WHERE message_hash = ?", hash).Scan(&seen); err == nil {
-			// Already seen: check for reclassify, retroactive archiving, and encrypted_email backfill.
-			if opts.Reclassify || (!opts.DryRun && (opts.ArchiveHandled || cipher != nil)) {
-				var itemID, itemJobID int64
-				var company, title, label, confidence, evidence, actionState, matchedVia string
-				var archived, hasBlob int
-				err := st.DB.QueryRow(
-					`SELECT id, job_id, company, title, label, confidence, evidence, action_state, archived,
+		if !opts.CalendarOnly {
+			if err := st.DB.QueryRow("SELECT 1 FROM inbox_seen WHERE message_hash = ?", hash).Scan(&seen); err == nil {
+				// Already seen: check for reclassify, retroactive archiving, and encrypted_email backfill.
+				if opts.Reclassify || (!opts.DryRun && (opts.ArchiveHandled || cipher != nil)) {
+					var itemID, itemJobID int64
+					var company, title, label, confidence, evidence, actionState, matchedVia string
+					var archived, hasBlob int
+					err := st.DB.QueryRow(
+						`SELECT id, job_id, company, title, label, confidence, evidence, action_state, archived,
 					        CASE WHEN encrypted_email IS NOT NULL THEN 1 ELSE 0 END, COALESCE(matched_via, '')
 					 FROM inbox_items WHERE message_hash = ?`,
-					hash,
-				).Scan(&itemID, &itemJobID, &company, &title, &label, &confidence, &evidence, &actionState, &archived, &hasBlob, &matchedVia)
-				if err == nil {
-					needReclass := opts.Reclassify && (archived == 0 || view.CanArchive(m))
-					needBF := !opts.DryRun && cipher != nil && (hasBlob == 0 || matchedVia == "" || opts.Backfill)
-					if needReclass || needBF {
-						needBody = append(needBody, bodyCandidate{
-							msg:          m,
-							hash:         hash,
-							isBackfill:   needBF && !needReclass,
-							isReclassify: needReclass,
-							itemID:       itemID,
-							itemJobID:    itemJobID,
-							itemCompany:  company,
-							itemTitle:    title,
-							itemLabel:    label,
-							itemConf:     confidence,
-							itemEvidence: evidence,
-							itemState:    actionState,
-							itemArchived: archived != 0,
-						})
-						needBodyIDs = append(needBodyIDs, m.ID)
-					} else if !opts.DryRun && opts.ArchiveHandled && archived == 0 && actionState != "open" && shouldArchive(Classification{Label: Label(label), Confidence: confidence}) && view.CanArchive(m) {
-						toArchiveIDs = append(toArchiveIDs, m.ID)
-						archiveHashes[m.ID] = hash
+						hash,
+					).Scan(&itemID, &itemJobID, &company, &title, &label, &confidence, &evidence, &actionState, &archived, &hasBlob, &matchedVia)
+					if err == nil {
+						needReclass := opts.Reclassify && (archived == 0 || view.CanArchive(m))
+						needBF := !opts.DryRun && cipher != nil && (hasBlob == 0 || matchedVia == "" || opts.Backfill)
+						if needReclass || needBF {
+							needBody = append(needBody, bodyCandidate{
+								msg:          m,
+								hash:         hash,
+								isBackfill:   needBF && !needReclass,
+								isReclassify: needReclass,
+								itemID:       itemID,
+								itemJobID:    itemJobID,
+								itemCompany:  company,
+								itemTitle:    title,
+								itemLabel:    label,
+								itemConf:     confidence,
+								itemEvidence: evidence,
+								itemState:    actionState,
+								itemArchived: archived != 0,
+							})
+							needBodyIDs = append(needBodyIDs, m.ID)
+						} else if !opts.DryRun && opts.ArchiveHandled && archived == 0 && actionState != "open" && shouldArchive(Classification{Label: Label(label), Confidence: confidence}) && view.CanArchive(m) {
+							toArchiveIDs = append(toArchiveIDs, m.ID)
+							archiveHashes[m.ID] = hash
+						}
 					}
 				}
+				continue
 			}
-			continue
 		}
 		if len(jobs) == 0 {
 			continue
@@ -582,6 +585,43 @@ func scanMailboxView(
 			})
 		}
 
+		// Calendar content must never widen the set of messages admitted to the inbox.
+		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.from.Name, body)
+		if n.isBackfill || n.isReclassify {
+			matchedJobs = []AppliedJob{{ID: n.itemJobID, Company: n.itemCompany, Title: n.itemTitle, CompanyNorm: normalize.NormCompany(n.itemCompany)}}
+		}
+		var invites []store.Invitation
+		if len(matchedJobs) > 0 {
+			kind := entry.hit.Kind
+			if n.isBackfill || n.isReclassify {
+				kind = "stored"
+			}
+			job, ambiguous := calendarRole(matchedJobs[0], jobs, kind, m.Subject, bodyObj)
+			invites = invitations(bodyObj, m, job, ambiguous)
+		}
+		saveInvites := func(tx *sql.Tx) error {
+			for _, invite := range invites {
+				if err := store.SaveInvitation(tx, invite); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if opts.CalendarOnly || n.isBackfill || n.isReclassify {
+			if len(invites) > 0 && !opts.DryRun {
+				if err := st.WithTx(saveInvites); err != nil {
+					return scanned, related, backfilled, reclassified, archivedCount, actionableCount, pendingAgentCount, err
+				}
+			}
+			if opts.CalendarOnly {
+				ids := make(map[string]bool)
+				for _, v := range invites {
+					ids[v.ID] = true
+				}
+				related += len(ids)
+				continue
+			}
+		}
 		if n.isBackfill {
 			receivedAt := parseEmailDate(m.Date)
 			encBlob, sealErr := sealBlob(receivedAt)
@@ -686,7 +726,6 @@ func scanMailboxView(
 			continue
 		}
 
-		matchedJobs := Stage2(entry.hit, jobs, m.Subject+" "+entry.from.Name, body)
 		if len(matchedJobs) == 0 {
 			continue
 		}
@@ -770,6 +809,9 @@ func scanMailboxView(
 					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
 					n.hash, job.ID, job.Company, job.Title, string(c.Label), c.Confidence, c.Evidence, receivedAt, actionState, now, resolvedAt, blobArg, entry.hit.Kind,
 				); err != nil {
+					return err
+				}
+				if err := saveInvites(tx); err != nil {
 					return err
 				}
 				detail := fmt.Sprintf(`%s (%s) %s: "%s"`, c.Label, c.Confidence, receivedAt[:10], c.Evidence)
@@ -1032,6 +1074,11 @@ func (v *jmapMailboxView) Archive(ctx context.Context, ids []string) ([]string, 
 
 // Scan runs the privacy-gated inbox scan over JMAP or IMAP.
 func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, error) {
+	if opts.CalendarOnly {
+		opts.ArchiveHandled = false
+		opts.Reclassify = false
+		opts.Backfill = false
+	}
 	cipher, err := resolveCipher(opts)
 	if err != nil {
 		return ScanResult{}, err
@@ -1053,6 +1100,11 @@ func Scan(ctx context.Context, st *store.Store, opts ScanOptions) (ScanResult, e
 	sinceDays := opts.SinceDays
 	if sinceDays <= 0 {
 		sinceDays = 60
+	}
+	if !opts.DryRun && st.Backend == store.BackendTurso && !st.SyncCapable() {
+		if err := st.EnsureInterviews(); err != nil {
+			return ScanResult{}, err
+		}
 	}
 	jobs, err := AppliedJobs(st, max(sinceDays, 180))
 	if err != nil {

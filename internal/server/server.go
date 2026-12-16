@@ -273,6 +273,9 @@ func (s *Server) registerRoutes() {
 	api.POST("/jobs/:id/notes", s.handleAddNote)
 	api.GET("/pipeline", s.handlePipeline)
 	api.POST("/ingest", s.handleIngest)
+	api.GET("/interviews", s.calendar)
+	api.POST("/interviews", s.changeInterview)
+	api.PATCH("/interviews/:id", s.changeInterview)
 	api.GET("/inbox", s.handleInboxDashboard)
 	api.GET("/inbox/:id/email", s.handleGetInboxEmail)
 	api.PATCH("/inbox/:id", s.handleResolveInboxItem)
@@ -1921,9 +1924,11 @@ func (s *Server) handleInboxScan(c *echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
 	sinceDays := 60
+	calendarOnly := false
 	dryRun := false
 	if c.Request().Body != nil {
 		if body, err := readJSONMap(c.Request()); err == nil {
+			calendarOnly, _ = body["calendarOnly"].(bool)
 			if sd, ok := parseOptionalFloat(body["sinceDays"]); ok && sd != nil && *sd >= 1 && *sd <= 365 {
 				sinceDays = int(*sd)
 			}
@@ -1946,11 +1951,12 @@ func (s *Server) handleInboxScan(c *echo.Context) error {
 		}
 	}
 	res, err := inbox.Scan(c.Request().Context(), s.store, inbox.ScanOptions{
-		InboxConfig: cfg,
-		SinceDays:   sinceDays,
-		DryRun:      dryRun,
-		LLM:         llmCfg,
-		Cipher:      s.mailCipher,
+		InboxConfig:  cfg,
+		CalendarOnly: calendarOnly,
+		SinceDays:    sinceDays,
+		DryRun:       dryRun,
+		LLM:          llmCfg,
+		Cipher:       s.mailCipher,
 	})
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
