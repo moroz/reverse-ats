@@ -36,6 +36,7 @@ import {
   isPrepJobActive,
   isPrepJobFailed,
   type ApplyStageResult,
+  type HideAppliedMode,
   type JobDetailView,
   type PrepareMode,
   type QueueItemView,
@@ -74,14 +75,16 @@ function hasOpenOverlay(): boolean {
 
 export function QueueView({
   data,
+  onHideAppliedChange,
   cvNamePrefix = "CV",
   essayModel,
 }: {
   data: QueueResponse;
+  onHideAppliedChange: (mode: HideAppliedMode) => void;
   cvNamePrefix?: string;
   essayModel?: string;
 }) {
-  const { navigate, refresh } = useRouter();
+  const { refresh } = useRouter();
   const toast = useToast();
 
   const [cursor, setCursor] = useState(0);
@@ -445,9 +448,10 @@ export function QueueView({
     [copyText, toast],
   );
 
-  function toggleIncludeDuplicates() {
-    navigate(data.includeDuplicates ? "/queue" : "/queue?includeDuplicates=1");
-  }
+  const hideApplied: HideAppliedMode = data.hideApplied ?? (data.includeDuplicates ? "none" : "active");
+  const hiddenCompanyCount =
+    data.skippedAppliedCompanies ?? (hideApplied === "active" ? data.skippedActiveCompanies : 0);
+  const totalExplicitCount = data.totalExplicitCount ?? data.explicitCount;
 
   useEffect(() => {
     function move(delta: number, where: "page" | "row" | "pane") {
@@ -555,9 +559,10 @@ export function QueueView({
                   {activePrepCount} preparing
                 </Badge>
               )}
-              {data.skippedActiveCompanies > 0 && !data.includeDuplicates && (
+              {hiddenCompanyCount > 0 && hideApplied !== "none" && (
                 <Badge variant="outline" className="num rounded-md px-1.5 text-xs text-muted-foreground">
-                  {data.skippedActiveCompanies} active-company hidden
+                  {hiddenCompanyCount} {hideApplied === "any" ? "applied" : "active"}{" "}
+                  {hiddenCompanyCount === 1 ? "opening" : "openings"} hidden
                 </Badge>
               )}
             </div>
@@ -614,18 +619,27 @@ export function QueueView({
                       : `Prepare #${cur.id}`}
               </Button>
             )}
-            <Button
-              type="button"
-              variant={data.includeDuplicates ? "secondary" : "outline"}
-              size="sm"
-              onClick={toggleIncludeDuplicates}
-              aria-pressed={data.includeDuplicates}
-              title="Toggle showing roles at companies where you already have an active applied, interviewing, or offer application"
-            >
-              <Building2 className="size-3.5" aria-hidden />
-              {data.includeDuplicates ? "Showing active companies" : "Include active companies"}
-            </Button>
-            {data.explicitCount > 0 && (
+            <Select value={hideApplied} onValueChange={(v) => onHideAppliedChange(v as HideAppliedMode)}>
+              <SelectTrigger
+                aria-label="Filter companies by application history"
+                title="Hide companies with active processes (applied, interviewing, offer), hide all previously applied companies, or show all"
+                className={cn(
+                  "w-[12.5rem] bg-background text-xs",
+                  hideApplied !== "none" && "border-primary/45 bg-primary/5",
+                )}
+              >
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <Building2 className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
+                  <SelectValue />
+                </span>
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="active">Hide active companies</SelectItem>
+                <SelectItem value="any">Hide all applied</SelectItem>
+                <SelectItem value="none">Show all companies</SelectItem>
+              </SelectContent>
+            </Select>
+            {totalExplicitCount > 0 && (
               <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={clearPins}>
                 <Trash2 className="size-3.5" aria-hidden />
                 Clear pins
@@ -899,16 +913,11 @@ export function QueueView({
 
                     {/* Role & Company Metadata */}
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                      {item.activeCompany && (
-                        <Badge
-                          variant="outline"
-                          className="rounded-md border-amber-500/40 bg-amber-500/12 px-1.5 font-semibold text-amber-800 dark:text-amber-300"
-                          title="Company already has an active application (applied, interviewing, or offer)"
-                        >
-                          Active company
-                        </Badge>
-                      )}
-                      <CompanyFlags prior={item.priorApplications} open={item.otherOpenRoles} />
+                      <CompanyFlags
+                        prior={item.priorApplications}
+                        active={item.activeApplications}
+                        open={item.otherOpenRoles}
+                      />
                       <RemotePill remote={item.remote} />
                       {item.location && <span className="max-w-52 truncate">{item.location}</span>}
                       <SalaryBadge salary={item.salary} />

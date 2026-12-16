@@ -78,7 +78,12 @@ export function PipelineBoard({ columns, showClosed }: { columns: PipelineColumn
                           <ScoreBadge score={j.score} />
                           <Link href={`/jobs/${j.id}`} className="min-w-0 flex-1 hover:underline">
                             <div className="flex flex-wrap items-center gap-1 text-sm font-semibold text-foreground">
-                              {j.company} <CompanyFlags prior={j.priorApplications} open={j.otherOpenRoles} />
+                              {j.company}{" "}
+                              <CompanyFlags
+                                prior={j.priorApplications}
+                                active={j.activeApplications}
+                                open={j.otherOpenRoles}
+                              />
                             </div>
                             <div className="line-clamp-2 text-xs text-muted-foreground">{j.title}</div>
                           </Link>

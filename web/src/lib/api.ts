@@ -1,6 +1,7 @@
 import type {
   ApplicationPatch,
   ApplyStageResult,
+  HideAppliedMode,
   InboxDashboardResponse,
   InboxEmailView,
   InboxItemView,
@@ -34,10 +35,11 @@ export const api = {
   meta: () => call<MetaResponse>("/api/meta"),
   stats: () => call<StatsResponse>("/api/stats"),
   jobs: (search: string) => call<JobsPageResponse>(`/api/jobs${search ? `?${search.replace(/^\?/, "")}` : ""}`),
-  queue: (opts: { limit?: number; includeDuplicates?: boolean } = {}) => {
+  queue: (opts: { limit?: number; includeDuplicates?: boolean; hideApplied?: HideAppliedMode } = {}) => {
     const sp = new URLSearchParams();
     if (opts.limit) sp.set("limit", String(opts.limit));
-    if (opts.includeDuplicates) sp.set("includeDuplicates", "1");
+    if (opts.hideApplied) sp.set("hideApplied", opts.hideApplied);
+    else if (opts.includeDuplicates) sp.set("includeDuplicates", "1");
     const qs = sp.toString();
     return call<QueueResponse>(`/api/queue${qs ? `?${qs}` : ""}`);
   },

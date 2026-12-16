@@ -68,13 +68,13 @@ CRM & Web UI
   serve [--host ...] [--port ...]   alias for crm
   sync [--pull] [--push] [--stats] [--json]
                                     sync local Turso replica with remote Turso Cloud
-  next [-n N] [--include-duplicates] [--json]
+  next [-n N] [--include-duplicates | --hide-applied] [--json]
                                     show the next job(s) to apply to (queue_rank first, then shortlisted by score, skipping active duplicate companies)
-  queue [list | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
+  queue [list [--include-duplicates | --hide-applied] | set <ids...> | add [--top] <ids...> | remove <ids...> | clear]
                                     inspect or manage the explicit application queue in the DB
-  apply [<id | next> ...] [--cdp] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
+  apply [<id | next> ...] [--hide-applied] [--cdp] [--cdp-url URL] [--browser-profile DIR] [--browser-bin BIN] [--fetch-form] [--install] [--cv PATH] [--chromium PATH] [--answers-json FILE]
                                     launch visible Chromium (or dedicated Brave via --cdp) to prefill ATS forms from DB + config/applicant-profile.toml (never clicks Submit)
-  list [--status S] [--min N] [--limit N] [--json] [--fields a,b]
+  list [--status S] [--min N] [--hide-active | --hide-applied] [--limit N] [--json] [--fields a,b]
   show <id> [--json]
   add --url U --company C --title T [--location L] [--remote R] [--status S] [--description D]
   applied <id> [<id> ...] [--note "..."]
@@ -82,7 +82,7 @@ CRM & Web UI
   note <id> <text...>
   app show <id> [--json]
   app set <id> [--apply-url U] [--ats T] [--email E] [--salary S] [--cv C] [--notes N] [--cover-letter-file F] [--answers-json F|-] [--schema-json F|-] [--answer K=V]
-  app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] <id | next> [...] [--json]
+  app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] [--hide-applied] <id | next> [...] [--json]
                                     fetch live ATS form & prepare factual fields (default), draft essays, or draft a cover letter with [essay] model + dossiers
   app cover-letter <id> [--print-path] [--json]
                                     compile/materialize a per-company cover letter PDF via Typst
@@ -615,14 +615,47 @@ func listJobs(st *store.Store, f store.ListJobsFilter, limit int) ([]model.JobRo
 	return rows, nil
 }
 
+func resolveListHideApplied(hideActive, hideApplied bool) (store.HideAppliedMode, error) {
+	if hideActive && hideApplied {
+		return store.HideAppliedNone, errors.New("cannot combine --hide-active and --hide-applied")
+	}
+	if hideApplied {
+		return store.HideAppliedAny, nil
+	}
+	if hideActive {
+		return store.HideAppliedActive, nil
+	}
+	return store.HideAppliedNone, nil
+}
+
+func resolveQueueHideApplied(includeDups, hideApplied bool) (store.HideAppliedMode, error) {
+	if includeDups && hideApplied {
+		return store.HideAppliedNone, errors.New("cannot combine --include-duplicates and --hide-applied")
+	}
+	if includeDups {
+		return store.HideAppliedNone, nil
+	}
+	if hideApplied {
+		return store.HideAppliedAny, nil
+	}
+	return store.HideAppliedActive, nil
+}
+
 func cmdList(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	statusStr := fs.String("status", "", "comma-separated status filter")
 	minScore := fs.Int("min", 0, "minimum triage score")
+	hideActive := fs.Bool("hide-active", false, "hide companies with an active applied/interviewing/offer job")
+	hideApplied := fs.Bool("hide-applied", false, "hide companies with any prior application (including rejected/ghosted/withdrawn)")
 	limit := fs.Int("limit", 50, "max rows")
 	asJSON := fs.Bool("json", false, "output JSON")
 	fields := fs.String("fields", "", "comma-separated JSON fields")
 	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+
+	hideMode, err := resolveListHideApplied(*hideActive, *hideApplied)
+	if err != nil {
 		return err
 	}
 
@@ -636,10 +669,11 @@ func cmdList(st *store.Store, args []string) error {
 		}
 	}
 	rows, err := listJobs(st, store.ListJobsFilter{
-		Statuses: statuses,
-		MinScore: *minScore,
-		Sort:     store.SortScore,
-		Dir:      store.DirDesc,
+		Statuses:    statuses,
+		MinScore:    *minScore,
+		HideApplied: hideMode,
+		Sort:        store.SortScore,
+		Dir:         store.DirDesc,
 	}, *limit)
 	if err != nil {
 		return err
@@ -727,11 +761,16 @@ func cmdNext(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("next", flag.ContinueOnError)
 	n := fs.Int("n", 1, "number of upcoming jobs to show")
 	includeDups := fs.Bool("include-duplicates", false, "include companies with an active applied/interviewing/offer job")
+	hideApplied := fs.Bool("hide-applied", false, "also hide companies with any prior application (rejected/ghosted/withdrawn)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
 	}
-	rows, err := st.ListNextQueue(*n, *includeDups)
+	hideMode, err := resolveQueueHideApplied(*includeDups, *hideApplied)
+	if err != nil {
+		return err
+	}
+	rows, err := st.ListNextQueueWithFilter(*n, hideMode)
 	if err != nil {
 		return err
 	}
@@ -824,11 +863,16 @@ func cmdQueue(st *store.Store, args []string) error {
 		fs := flag.NewFlagSet("queue list", flag.ContinueOnError)
 		n := fs.Int("n", 20, "max jobs to show")
 		includeDups := fs.Bool("include-duplicates", false, "include active duplicate companies")
+		hideApplied := fs.Bool("hide-applied", false, "also hide companies with any prior application (rejected/ghosted/withdrawn)")
 		asJSON := fs.Bool("json", false, "output JSON")
 		if err := parseFlexibleFlags(fs, rest); err != nil {
 			return err
 		}
-		rows, err := st.ListNextQueue(*n, *includeDups)
+		hideMode, err := resolveQueueHideApplied(*includeDups, *hideApplied)
+		if err != nil {
+			return err
+		}
+		rows, err := st.ListNextQueueWithFilter(*n, hideMode)
 		if err != nil {
 			return err
 		}
@@ -914,14 +958,20 @@ func cmdApply(ctx context.Context, st *store.Store, paths config.Paths, args []s
 	answersFile := fs.String("answers-json", "", "optional extra answers JSON file keyed by job ID")
 	installDriver := fs.Bool("install", false, "install Playwright Go protocol driver")
 	fetchForm := fs.Bool("fetch-form", false, "fetch & save ATS form schema into DB and print fields without opening Chromium")
+	hideApplied := fs.Bool("hide-applied", false, "when resolving 'next', also hide companies with any prior application (rejected/ghosted/withdrawn)")
 	if err := parseFlexibleFlags(fs, args); err != nil {
 		return err
+	}
+
+	nextHideMode := store.HideAppliedActive
+	if *hideApplied {
+		nextHideMode = store.HideAppliedAny
 	}
 
 	var jobIDs []int64
 	for _, a := range fs.Args() {
 		if strings.EqualFold(a, "next") {
-			rows, err := st.ListNextQueue(1, false)
+			rows, err := st.ListNextQueueWithFilter(1, nextHideMode)
 			if err != nil {
 				return err
 			}
@@ -1376,11 +1426,12 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		essaysFlag := fs.Bool("essays", false, "draft open-ended essay answers using the [essay] strong model and career dossiers")
 		coverLetterFlag := fs.Bool("cover-letter", false, "draft a tailored cover letter using the [essay] strong model and career dossiers")
 		modeFlag := fs.String("mode", "", "preparation mode: factual (default), essays, cover_letter, or full")
+		hideApplied := fs.Bool("hide-applied", false, "when resolving 'next', also hide companies with any prior application (rejected/ghosted/withdrawn)")
 		if err := parseFlexibleFlags(fs, rest); err != nil {
 			return err
 		}
 		if fs.NArg() < 1 {
-			return errors.New("usage: jobhunt app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] <id | next> [...] [--json]")
+			return errors.New("usage: jobhunt app prepare [--essays | --cover-letter | --mode factual|essays|cover_letter|full] [--hide-applied] <id | next> [...] [--json]")
 		}
 		modeFlagsCount := 0
 		if *essaysFlag {
@@ -1405,10 +1456,14 @@ func cmdApp(ctx context.Context, st *store.Store, paths config.Paths, args []str
 		if err != nil {
 			return err
 		}
+		nextHideMode := store.HideAppliedActive
+		if *hideApplied {
+			nextHideMode = store.HideAppliedAny
+		}
 		ids := make([]int64, 0, fs.NArg())
 		for _, raw := range fs.Args() {
 			if strings.EqualFold(strings.TrimSpace(raw), "next") {
-				rows, err := st.ListNextQueue(1, false)
+				rows, err := st.ListNextQueueWithFilter(1, nextHideMode)
 				if err != nil {
 					return err
 				}

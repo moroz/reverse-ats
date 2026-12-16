@@ -1088,3 +1088,229 @@ emailMode = "per-company"
 		t.Fatalf("expected enqueued cover_letter mode, got %+v", enq)
 	}
 }
+
+func TestHideAppliedCompaniesAPI(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// ActiveCo: 2 active processes + 1 shortlisted opening (score 96).
+	// PastCo: 1 rejected application + 1 shortlisted opening (score 90).
+	// FreshCo: 1 shortlisted opening (score 84).
+	_, err = ingest.IngestRawJobs(st, []model.RawJob{
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/activeco/1", Title: "Senior Go Engineer", Company: "ActiveCo"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/activeco/2", Title: "Staff Backend Engineer", Company: "ActiveCo"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/activeco/3", Title: "Principal Systems Engineer", Company: "ActiveCo"},
+		{Source: "greenhouse", URL: "https://boards.greenhouse.io/pastco/jobs/1", Title: "Backend Engineer", Company: "PastCo"},
+		{Source: "greenhouse", URL: "https://boards.greenhouse.io/pastco/jobs/2", Title: "Staff Go Engineer", Company: "PastCo"},
+		{Source: "ashby", URL: "https://jobs.ashbyhq.com/freshco/1", Title: "Senior Fullstack Engineer", Company: "FreshCo"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setStatus := func(id int64, status model.Status) {
+		t.Helper()
+		if err := st.SetStatus(id, status, "cli", ""); err != nil {
+			t.Fatalf("SetStatus(%d, %s): %v", id, status, err)
+		}
+	}
+	setScore := func(id int64, score int) {
+		t.Helper()
+		if _, err := st.DB.Exec("UPDATE jobs SET score = ? WHERE id = ?", score, id); err != nil {
+			t.Fatalf("set score(%d, %d): %v", id, score, err)
+		}
+	}
+	setStatus(1, model.StatusApplied)
+	setStatus(2, model.StatusInterviewing)
+	setStatus(3, model.StatusShortlisted)
+	setStatus(4, model.StatusRejected)
+	setStatus(5, model.StatusShortlisted)
+	setStatus(6, model.StatusShortlisted)
+	setScore(3, 96)
+	setScore(5, 90)
+	setScore(6, 84)
+	if _, err := st.SetQueue([]int64{5}); err != nil {
+		t.Fatalf("SetQueue([5]): %v", err)
+	}
+
+	srv := New(st, Options{Host: "127.0.0.1", Port: 4325})
+	h := srv.Handler()
+
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4325"+path, nil)
+		req.Host = "127.0.0.1:4325"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	type jobsResp struct {
+		Items              []JobListView `json:"items"`
+		Total              int           `json:"total"`
+		HideApplied        string        `json:"hideApplied"`
+		HiddenCompanyCount int           `json:"hiddenCompanyCount"`
+	}
+
+	// 1. Default /api/jobs?tab=shortlisted returns all 3 and exposes activeApplications=2 on ActiveCo (#3).
+	rec := get("/api/jobs?tab=shortlisted")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jAll jobsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &jAll); err != nil {
+		t.Fatal(err)
+	}
+	if jAll.Total != 3 || len(jAll.Items) != 3 || jAll.HideApplied != "none" || jAll.HiddenCompanyCount != 0 {
+		t.Fatalf("unexpected default /api/jobs response: %+v", jAll)
+	}
+	if jAll.Items[0].ID != 3 || jAll.Items[0].ActiveApplications != 2 || jAll.Items[0].PriorApplications != 2 {
+		t.Fatalf("expected ActiveCo #3 with activeApplications=2 priorApplications=2, got %+v", jAll.Items[0])
+	}
+
+	// 2. /api/jobs?tab=shortlisted&hideApplied=active hides ActiveCo (#3), keeping PastCo (#5) & FreshCo (#6).
+	rec = get("/api/jobs?tab=shortlisted&hideApplied=active")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs?hideApplied=active status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jActive jobsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &jActive); err != nil {
+		t.Fatal(err)
+	}
+	if jActive.Total != 2 || len(jActive.Items) != 2 || jActive.HideApplied != "active" || jActive.HiddenCompanyCount != 1 {
+		t.Fatalf("unexpected hideApplied=active response: %+v", jActive)
+	}
+	if jActive.Items[0].ID != 5 || jActive.Items[1].ID != 6 {
+		t.Fatalf("expected [#5, #6], got %+v", jActive.Items)
+	}
+
+	// 3. /api/jobs?tab=shortlisted&hideApplied=any hides both ActiveCo (#3) & PastCo (#5).
+	rec = get("/api/jobs?tab=shortlisted&hideApplied=any")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs?hideApplied=any status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jAny jobsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &jAny); err != nil {
+		t.Fatal(err)
+	}
+	if jAny.Total != 1 || len(jAny.Items) != 1 || jAny.Items[0].ID != 6 || jAny.HideApplied != "any" || jAny.HiddenCompanyCount != 2 {
+		t.Fatalf("unexpected hideApplied=any response: %+v", jAny)
+	}
+
+	// 3b. /api/jobs?tab=all&hideApplied=active keeps ActiveCo's applied/interviewing jobs visible while hiding #3.
+	rec = get("/api/jobs?tab=all&hideApplied=active")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/jobs?tab=all&hideApplied=active status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var jAllTab jobsResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &jAllTab); err != nil {
+		t.Fatal(err)
+	}
+	if jAllTab.Total != 5 || jAllTab.HiddenCompanyCount != 1 {
+		t.Fatalf("unexpected tab=all hideApplied=active response: %+v", jAllTab)
+	}
+
+	// 4. /api/queue supports hideApplied=active (default), hideApplied=any, hideApplied=none,
+	// legacy includeDuplicates=1, precedence, and safe fallback on unknown values.
+	type queueResp struct {
+		Items                   []QueueItemView `json:"items"`
+		Total                   int             `json:"total"`
+		ExplicitCount           int             `json:"explicitCount"`
+		TotalExplicitCount      int             `json:"totalExplicitCount"`
+		SkippedActiveCompanies  int             `json:"skippedActiveCompanies"`
+		SkippedAppliedCompanies int             `json:"skippedAppliedCompanies"`
+		HideApplied             string          `json:"hideApplied"`
+		IncludeDuplicates       bool            `json:"includeDuplicates"`
+	}
+	rec = get("/api/queue")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qDef queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qDef); err != nil {
+		t.Fatal(err)
+	}
+	if qDef.Total != 2 || qDef.ExplicitCount != 1 || qDef.TotalExplicitCount != 1 || qDef.HideApplied != "active" || qDef.SkippedActiveCompanies != 1 || qDef.SkippedAppliedCompanies != 1 || qDef.IncludeDuplicates {
+		t.Fatalf("unexpected default /api/queue response: %+v", qDef)
+	}
+
+	// Pinned PastCo #5 is hidden under hideApplied=any, while totalExplicitCount still reports 1 pin.
+	rec = get("/api/queue?hideApplied=any")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?hideApplied=any status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qAny queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qAny); err != nil {
+		t.Fatal(err)
+	}
+	if qAny.Total != 1 || qAny.ExplicitCount != 0 || qAny.TotalExplicitCount != 1 || len(qAny.Items) != 1 || qAny.Items[0].ID != 6 || qAny.HideApplied != "any" || qAny.SkippedAppliedCompanies != 2 || qAny.IncludeDuplicates {
+		t.Fatalf("unexpected /api/queue?hideApplied=any response: %+v", qAny)
+	}
+
+	rec = get("/api/queue?hideApplied=none")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?hideApplied=none status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qNone queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qNone); err != nil {
+		t.Fatal(err)
+	}
+	if qNone.Total != 3 || len(qNone.Items) != 3 || qNone.HideApplied != "none" || qNone.SkippedAppliedCompanies != 0 || !qNone.IncludeDuplicates {
+		t.Fatalf("unexpected /api/queue?hideApplied=none response: %+v", qNone)
+	}
+
+	// Legacy includeDuplicates=1 remains backwards-compatible.
+	rec = get("/api/queue?includeDuplicates=1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?includeDuplicates=1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qLegacy queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qLegacy); err != nil {
+		t.Fatal(err)
+	}
+	if qLegacy.Total != 3 || qLegacy.HideApplied != "none" || !qLegacy.IncludeDuplicates {
+		t.Fatalf("unexpected /api/queue?includeDuplicates=1 response: %+v", qLegacy)
+	}
+
+	// Explicit hideApplied takes precedence over legacy includeDuplicates=1.
+	rec = get("/api/queue?hideApplied=any&includeDuplicates=1")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?hideApplied=any&includeDuplicates=1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qPrec queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qPrec); err != nil {
+		t.Fatal(err)
+	}
+	if qPrec.Total != 1 || qPrec.HideApplied != "any" || qPrec.IncludeDuplicates {
+		t.Fatalf("expected hideApplied=any to take precedence over includeDuplicates=1, got %+v", qPrec)
+	}
+
+	// Invalid hideApplied safely falls back to active (never silently turns off duplicate protection).
+	rec = get("/api/queue?hideApplied=typo")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/queue?hideApplied=typo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var qTypo queueResp
+	if err := json.Unmarshal(rec.Body.Bytes(), &qTypo); err != nil {
+		t.Fatal(err)
+	}
+	if qTypo.Total != 2 || qTypo.HideApplied != "active" || qTypo.IncludeDuplicates {
+		t.Fatalf("expected invalid hideApplied to fall back to active, got %+v", qTypo)
+	}
+
+	// 5. Dashboard /api/inbox topShortlisted excludes active companies (ActiveCo #3).
+	rec = get("/api/inbox")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/inbox status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var dashResp struct {
+		TopShortlisted []JobListView `json:"topShortlisted"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &dashResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(dashResp.TopShortlisted) != 2 || dashResp.TopShortlisted[0].ID != 5 || dashResp.TopShortlisted[1].ID != 6 {
+		t.Fatalf("expected dashboard topShortlisted to exclude ActiveCo #3, got %+v", dashResp.TopShortlisted)
+	}
+}

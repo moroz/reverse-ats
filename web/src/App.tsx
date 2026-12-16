@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowLeft } from "lucide-react";
 import { Dashboard } from "@/components/Dashboard";
 import { Header } from "@/components/Header";
@@ -12,10 +12,18 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { parseFilters } from "@/lib/params";
+import {
+  getSavedQueueHideApplied,
+  getSavedWorkbenchHideApplied,
+  parseFilters,
+  parseHideApplied,
+  saveQueueHideApplied,
+  saveWorkbenchHideApplied,
+} from "@/lib/params";
 import { Link, RouterProvider, useRouter } from "@/lib/router";
 import { ThemeProvider } from "@/lib/theme";
 import type {
+  HideAppliedMode,
   InboxDashboardResponse,
   JobDetailView,
   JobsPageResponse,
@@ -44,28 +52,70 @@ function WorkbenchPage({
   cvNamePrefix: string;
   essayModel?: string;
 }) {
-  const { search, searchParams, refreshTick } = useRouter();
+  const { pathname, search, searchParams, navigate, refreshTick } = useRouter();
   const toast = useToast();
-  const filters = useMemo(() => parseFilters(searchParams), [searchParams]);
+  const [savedHideApplied, setSavedHideApplied] = useState<HideAppliedMode>(() => getSavedWorkbenchHideApplied());
+  const parsedFilters = useMemo(() => parseFilters(searchParams), [searchParams]);
+  const explicitHideApplied = searchParams.has("hideApplied");
+  const canUseHideApplied =
+    (parsedFilters.tab === "shortlisted" || parsedFilters.tab === "review") && !parsedFilters.status;
+  const effectiveHideApplied: HideAppliedMode = !canUseHideApplied
+    ? "none"
+    : explicitHideApplied
+      ? parsedFilters.hideApplied
+      : savedHideApplied;
+  const filters = useMemo(
+    () =>
+      parsedFilters.hideApplied === effectiveHideApplied
+        ? parsedFilters
+        : { ...parsedFilters, hideApplied: effectiveHideApplied },
+    [parsedFilters, effectiveHideApplied],
+  );
+  const apiSearch = useMemo(() => {
+    const next = new URLSearchParams(searchParams.toString());
+    if (effectiveHideApplied === "none") next.delete("hideApplied");
+    else next.set("hideApplied", effectiveHideApplied);
+    const qs = next.toString();
+    return qs ? `?${qs}` : "";
+  }, [searchParams, effectiveHideApplied]);
   const [page, setPage] = useState<JobsPageResponse | null>(null);
+
+  const handleHideAppliedChange = useCallback(
+    (mode: HideAppliedMode) => {
+      saveWorkbenchHideApplied(mode);
+      setSavedHideApplied(mode);
+      const next = new URLSearchParams(searchParams.toString());
+      if (mode === "none") next.delete("hideApplied");
+      else next.set("hideApplied", mode);
+      next.delete("page");
+      next.delete("offset");
+      const target = `${pathname}${next.size ? `?${next}` : ""}`;
+      if (target !== `${pathname}${search}`) {
+        navigate(target);
+      }
+    },
+    [pathname, search, searchParams, navigate],
+  );
 
   useEffect(() => {
     let cancelled = false;
     api
-      .jobs(search)
+      .jobs(apiSearch)
       .then((res) => !cancelled && setPage(res))
       .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
     return () => {
       cancelled = true;
     };
-  }, [search, refreshTick, toast]);
+  }, [apiSearch, refreshTick, toast]);
 
   return (
     <Workbench
       items={page?.items ?? []}
       total={page?.total ?? 0}
+      hiddenCompanyCount={page?.hiddenCompanyCount ?? 0}
       tabCounts={stats?.tabs ?? EMPTY_TABS}
       filters={filters}
+      onHideAppliedChange={handleHideAppliedChange}
       cvNamePrefix={cvNamePrefix}
       essayModel={essayModel}
     />
@@ -106,22 +156,40 @@ function DashboardPage() {
 }
 
 function QueuePage({ cvNamePrefix, essayModel }: { cvNamePrefix: string; essayModel?: string }) {
-  const { searchParams, refreshTick } = useRouter();
+  const { pathname, search, searchParams, navigate, refreshTick } = useRouter();
   const toast = useToast();
-  const includeDuplicates =
+  const [savedHideApplied, setSavedHideApplied] = useState<HideAppliedMode>(() => getSavedQueueHideApplied());
+  const includeDuplicatesParam =
     searchParams.get("includeDuplicates") === "1" || searchParams.get("includeDuplicates") === "true";
+  const hideApplied: HideAppliedMode = searchParams.has("hideApplied")
+    ? parseHideApplied(searchParams.get("hideApplied"), "active")
+    : includeDuplicatesParam
+      ? "none"
+      : savedHideApplied;
   const [data, setData] = useState<QueueResponse | null>(null);
+
+  const handleHideAppliedChange = useCallback(
+    (mode: HideAppliedMode) => {
+      saveQueueHideApplied(mode);
+      setSavedHideApplied(mode);
+      const target = mode === "active" ? "/queue" : `/queue?hideApplied=${mode}`;
+      if (target !== `${pathname}${search}`) {
+        navigate(target);
+      }
+    },
+    [pathname, search, navigate],
+  );
 
   useEffect(() => {
     let cancelled = false;
     api
-      .queue({ limit: 200, includeDuplicates })
+      .queue({ limit: 200, hideApplied })
       .then((res) => !cancelled && setData(res))
       .catch((e) => !cancelled && toast(e instanceof Error ? e.message : String(e), "error"));
     return () => {
       cancelled = true;
     };
-  }, [includeDuplicates, refreshTick, toast]);
+  }, [hideApplied, refreshTick, toast]);
 
   if (!data) {
     return (
@@ -134,7 +202,14 @@ function QueuePage({ cvNamePrefix, essayModel }: { cvNamePrefix: string; essayMo
       </div>
     );
   }
-  return <QueueView data={data} cvNamePrefix={cvNamePrefix} essayModel={essayModel} />;
+  return (
+    <QueueView
+      data={data}
+      onHideAppliedChange={handleHideAppliedChange}
+      cvNamePrefix={cvNamePrefix}
+      essayModel={essayModel}
+    />
+  );
 }
 
 function PipelinePage() {

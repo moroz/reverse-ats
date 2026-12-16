@@ -713,17 +713,73 @@ func DefaultSortForTab(tab model.TabKey) (SortKey, SortDir) {
 	return SortScore, DefaultDirForSort(SortScore)
 }
 
+type HideAppliedMode string
+
+const (
+	HideAppliedNone   HideAppliedMode = ""
+	HideAppliedActive HideAppliedMode = "active"
+	HideAppliedAny    HideAppliedMode = "any"
+)
+
+func ParseHideAppliedMode(raw string) HideAppliedMode {
+	mode, _ := ParseHideAppliedModeWithDefault(raw, HideAppliedNone)
+	return mode
+}
+
+// ParseHideAppliedModeWithDefault parses a hideApplied query value.
+// Recognized values: ""/"none"/"off"/"false"/"0" -> HideAppliedNone,
+// "active" -> HideAppliedActive, "any"/"applied" -> HideAppliedAny.
+// Unrecognized values return (fallback, false).
+func ParseHideAppliedModeWithDefault(raw string, fallback HideAppliedMode) (HideAppliedMode, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "none", "off", "false", "0":
+		return HideAppliedNone, true
+	case "active":
+		return HideAppliedActive, true
+	case "any", "applied":
+		return HideAppliedAny, true
+	default:
+		return fallback, false
+	}
+}
+
+func sqlStatusList(statuses []model.Status) string {
+	quoted := make([]string, len(statuses))
+	for i, st := range statuses {
+		quoted[i] = "'" + string(st) + "'"
+	}
+	return strings.Join(quoted, ",")
+}
+
+func appliedCompanyFilterSQL(mode HideAppliedMode) string {
+	switch mode {
+	case HideAppliedActive:
+		return fmt.Sprintf(
+			`company_norm NOT IN (SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s))`,
+			sqlStatusList(model.ActiveApplicationStatuses),
+		)
+	case HideAppliedAny:
+		return fmt.Sprintf(
+			`company_norm NOT IN (SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s))`,
+			sqlStatusList(model.AppliedStatuses),
+		)
+	default:
+		return ""
+	}
+}
+
 type ListJobsFilter struct {
-	Tab      model.TabKey
-	Status   model.Status
-	Statuses []model.Status
-	Query    string
-	MinScore int
-	Remote   string
-	Sort     SortKey
-	Dir      SortDir
-	Limit    int
-	Offset   int
+	Tab         model.TabKey
+	Status      model.Status
+	Statuses    []model.Status
+	Query       string
+	MinScore    int
+	Remote      string
+	HideApplied HideAppliedMode
+	Sort        SortKey
+	Dir         SortDir
+	Limit       int
+	Offset      int
 }
 
 func escapeLike(q string) string {
@@ -774,6 +830,12 @@ func buildWhere(f ListJobsFilter) (string, []any) {
 	if f.Remote != "" && f.Remote != "all" {
 		clauses = append(clauses, "remote = ?")
 		args = append(args, f.Remote)
+	}
+
+	if clause := appliedCompanyFilterSQL(f.HideApplied); clause != "" {
+		// Only exclude open candidate roles (new/shortlisted) so mixed queries like the
+		// "All" tab never hide the user's own applied/interviewing/offer records.
+		clauses = append(clauses, fmt.Sprintf("(status NOT IN (%s) OR %s)", sqlStatusList(model.OpenStatuses), clause))
 	}
 
 	if len(clauses) == 0 {
@@ -954,11 +1016,15 @@ func (s *Store) GetCompanyFlags(companyNorms []string) (map[string]model.Company
 	}
 	query := fmt.Sprintf(
 		`SELECT company_norm,
-		        SUM(CASE WHEN status IN ('applied','interviewing','offer','rejected','ghosted','withdrawn') THEN 1 ELSE 0 END) AS prior,
-		        SUM(CASE WHEN status IN ('new','shortlisted') THEN 1 ELSE 0 END) AS open
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS prior,
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS active,
+		        SUM(CASE WHEN status IN (%s) THEN 1 ELSE 0 END) AS open
 		 FROM jobs
 		 WHERE company_norm IN (%s)
 		 GROUP BY company_norm`,
+		sqlStatusList(model.AppliedStatuses),
+		sqlStatusList(model.ActiveApplicationStatuses),
+		sqlStatusList(model.OpenStatuses),
 		strings.Join(ph, ","),
 	)
 	rows, err := s.DB.Query(query, uniq...)
@@ -969,7 +1035,7 @@ func (s *Store) GetCompanyFlags(companyNorms []string) (map[string]model.Company
 	for rows.Next() {
 		var cn string
 		var f model.CompanyFlags
-		if err := rows.Scan(&cn, &f.Prior, &f.Open); err != nil {
+		if err := rows.Scan(&cn, &f.Prior, &f.Active, &f.Open); err != nil {
 			return nil, err
 		}
 		out[cn] = f
@@ -1227,7 +1293,7 @@ func (s *Store) UpsertApplication(jobID int64, p ApplicationPatch) (*model.Appli
 // GetActiveApplicationCompanies returns the set of company_norm values that currently
 // have an active application (applied, interviewing, or offer).
 func (s *Store) GetActiveApplicationCompanies() (map[string]bool, error) {
-	rows, err := s.DB.Query(`SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')`)
+	rows, err := s.DB.Query(fmt.Sprintf(`SELECT DISTINCT company_norm FROM jobs WHERE status IN (%s)`, sqlStatusList(model.ActiveApplicationStatuses)))
 	if err != nil {
 		return nil, err
 	}
@@ -1246,11 +1312,19 @@ func (s *Store) GetActiveApplicationCompanies() (map[string]bool, error) {
 // CountNextQueue returns the total number of eligible queue jobs and the number with an
 // explicit queue_rank, using the exact same eligibility rules as ListNextQueue.
 func (s *Store) CountNextQueue(includeActiveCompanyDups bool) (total int, explicit int, err error) {
+	mode := HideAppliedActive
+	if includeActiveCompanyDups {
+		mode = HideAppliedNone
+	}
+	return s.CountNextQueueWithFilter(mode)
+}
+
+// CountNextQueueWithFilter returns the total number of eligible queue jobs and explicit queue_rank count
+// under the given applied-company exclusion mode.
+func (s *Store) CountNextQueueWithFilter(hideApplied HideAppliedMode) (total int, explicit int, err error) {
 	dupFilter := ""
-	if !includeActiveCompanyDups {
-		dupFilter = ` AND company_norm NOT IN (
-			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')
-		)`
+	if clause := appliedCompanyFilterSQL(hideApplied); clause != "" {
+		dupFilter = " AND " + clause
 	}
 	query := fmt.Sprintf(
 		`SELECT COUNT(*), COALESCE(SUM(CASE WHEN queue_rank IS NOT NULL THEN 1 ELSE 0 END), 0)
@@ -1266,6 +1340,16 @@ func (s *Store) CountNextQueue(includeActiveCompanyDups bool) (total int, explic
 // then remaining shortlisted jobs by score DESC. By default it excludes companies that
 // already have an active application (applied, interviewing, or offer).
 func (s *Store) ListNextQueue(limit int, includeActiveCompanyDups bool) ([]model.JobRow, error) {
+	mode := HideAppliedActive
+	if includeActiveCompanyDups {
+		mode = HideAppliedNone
+	}
+	return s.ListNextQueueWithFilter(limit, mode)
+}
+
+// ListNextQueueWithFilter returns open candidate jobs ordered by explicit queue_rank ASC first,
+// then remaining shortlisted jobs by score DESC, applying the given applied-company exclusion mode.
+func (s *Store) ListNextQueueWithFilter(limit int, hideApplied HideAppliedMode) ([]model.JobRow, error) {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -1273,10 +1357,8 @@ func (s *Store) ListNextQueue(limit int, includeActiveCompanyDups bool) ([]model
 		limit = 500
 	}
 	dupFilter := ""
-	if !includeActiveCompanyDups {
-		dupFilter = ` AND company_norm NOT IN (
-			SELECT DISTINCT company_norm FROM jobs WHERE status IN ('applied', 'interviewing', 'offer')
-		)`
+	if clause := appliedCompanyFilterSQL(hideApplied); clause != "" {
+		dupFilter = " AND " + clause
 	}
 	query := fmt.Sprintf(
 		`SELECT %s FROM jobs

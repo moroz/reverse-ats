@@ -330,7 +330,11 @@ export function Dashboard({ data }: { data: InboxDashboardResponse }) {
                             {j.company} <span className="font-normal text-muted-foreground">— {j.title}</span>
                           </Link>
                           <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-                            <CompanyFlags prior={j.priorApplications} open={j.otherOpenRoles} />
+                            <CompanyFlags
+                              prior={j.priorApplications}
+                              active={j.activeApplications}
+                              open={j.otherOpenRoles}
+                            />
                             {j.location && <span className="max-w-44 truncate">{j.location}</span>}
                             <SalaryBadge salary={j.salary} />
                           </div>
